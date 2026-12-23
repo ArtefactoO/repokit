@@ -1,0 +1,64 @@
+[project]
+name = "example-go-ts"
+summary = "Go backend + React/Vite SPA + PostgreSQL."
+
+[codemap]
+output = "docs/CODEMAP.md"
+max_symbols_per_module = 10
+include_dirs = ["cmd", "internal", "web/src"]
+exclude_patterns = ["_test.go", ".test.ts", ".test.tsx", "testdata", "schema.d.ts", "fonts"]
+openapi = "web/openapi.json"
+extra_routes_dirs = ["internal/fleet"]
+migrations_dir = "migrations"
+adrs_dir = "docs/adr"
+env_file = ".env.example"
+package_json = "web/package.json"
+show_module_deps = true
+
+[frontend]
+routes_file = "web/src/main.tsx"
+primitives_files = ["web/src/components/ui.tsx"]
+token_files = ["web/src/theme.css"]
+api_scan_dirs = ["web/src/api", "web/src/routes", "web/src/components"]
+
+[doc_lint]
+include = ["AGENTS.md", "README.md", "docs/**/*.md", "internal/*/AGENTS.md", "web/AGENTS.md"]
+forbid_line_refs = true
+check_relative_links = true
+check_anchors = true
+check_backtick_paths = true
+max_agents_lines = 80
+max_domain_agents_lines = 45
+
+[[arch_lint.rules]]
+name = "ui-components-no-routes"
+from = ["web/src/components/**"]
+forbid_imports = ["web/src/routes"]
+reason = "переиспользуемые UI-компоненты не должны зависеть от страниц"
+
+[[arch_lint.rules]]
+name = "ui-no-raw-fetch"
+from = ["web/src/routes/**", "web/src/components/**"]
+forbid_pattern = "\\bfetch\\s*\\("
+reason = "сетевые запросы должны идти через web/src/api/client.ts"
+
+[[arch_lint.rules]]
+name = "ui-no-hardcoded-colors"
+from = ["web/src/routes/**", "web/src/components/**"]
+forbid_pattern = "(?:#[0-9a-fA-F]{3,8}\\b|\\brgba?\\s*\\()"
+reason = "используйте CSS-токены из web/src/theme.css"
+
+[arch_lint.file_size]
+max_lines = 600
+
+# Храповик для существующих крупных файлов (новые строго <= 600, старые не растут)
+[arch_lint.file_size.allow_max]
+"internal/compiler/compiler.go" = 900
+
+[[impact.doc_owners]]
+paths = ["internal/api/**", "web/openapi.json"]
+docs = ["internal/api/AGENTS.md"]
+
+[[impact.doc_owners]]
+paths = ["web/src/**"]
+docs = ["web/AGENTS.md"]

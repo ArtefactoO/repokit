@@ -1,0 +1,35 @@
+[project]
+name = "example-python-tsx"
+summary = "FastAPI backend + React/Expo frontend."
+
+[codemap]
+output = "docs/CODEMAP.md"
+max_symbols_per_module = 10
+include_dirs = ["services/api/app", "apps/mobile/src", "apps/admin/src"]
+exclude_patterns = ["_test.py", ".test.ts", ".test.tsx", "__tests__", "tests", "alembic"]
+migrations_dir = "services/api/migrations"
+env_file = ".env.example"
+package_json = "apps/mobile/package.json"
+show_module_deps = true
+
+[frontend]
+primitives_files = ["apps/mobile/src/components/ui.tsx"]
+api_scan_dirs = ["apps/mobile/src/api", "apps/mobile/src/screens"]
+
+[doc_lint]
+include = ["AGENTS.md", "README.md", "docs/**/*.md", "services/*/AGENTS.md", "apps/*/AGENTS.md"]
+forbid_line_refs = true
+check_relative_links = true
+check_anchors = true
+check_backtick_paths = true
+max_agents_lines = 80
+max_domain_agents_lines = 45
+
+[[arch_lint.rules]]
+name = "api-layer-no-screens"
+from = ["apps/mobile/src/api/**", "apps/mobile/src/state/**"]
+forbid_imports = ["apps/mobile/src/screens/**", "apps/mobile/src/components/**"]
+reason = "data-слой не должен зависеть от UI"
+
+[arch_lint.file_size]
+max_lines = 500

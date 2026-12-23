@@ -1,0 +1,39 @@
+[project]
+name = "example-rust-ts"
+summary = "Rust core workspace + TypeScript workers/clients + PostgreSQL."
+
+[codemap]
+output = "docs/CODEMAP.md"
+max_symbols_per_module = 12
+include_dirs = ["crates", "workers/src", "web/src"]
+exclude_patterns = [".test.ts", ".test.tsx", "testdata", "fixtures"]
+migrations_dir = "migrations"
+adrs_dir = "docs/adr"
+env_file = ".env.example"
+show_module_deps = true
+
+[doc_lint]
+include = ["AGENTS.md", "README.md", "docs/**/*.md", "crates/*/AGENTS.md", "workers/AGENTS.md", "web/AGENTS.md"]
+forbid_line_refs = true
+check_relative_links = true
+check_anchors = true
+check_backtick_paths = true
+max_agents_lines = 80
+max_domain_agents_lines = 45
+
+[[arch_lint.rules]]
+name = "kernel-is-isolated"
+from = ["crates/kernel/**"]
+forbid_imports = ["crates/api/**", "workers/**"]
+reason = "ядро не должно зависеть от transport-слоя и воркеров"
+
+[arch_lint.file_size]
+max_lines = 500
+
+[[impact.doc_owners]]
+paths = ["crates/kernel/**"]
+docs = ["crates/kernel/AGENTS.md"]
+
+[[impact.doc_owners]]
+paths = ["migrations/**"]
+docs = ["docs/CODEMAP.md"]

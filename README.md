@@ -1,70 +1,106 @@
 # repokit
 
-Единый статический CLI на Rust с `tree-sitter` для навигации, проверки документации и архитектурных границ в полиглотных репозиториях (Go, TypeScript/TSX, Python, Rust, SQL, OpenAPI, ADR).
+Статический CLI на Rust с `tree-sitter` для навигации, проверки документации и архитектурных границ в полиглотных репозиториях (Go, TypeScript/TSX, Python, Rust, SQL, OpenAPI, ADR).
 
-## Возможности
+На машине разработчика и в CI не требуются Rust, Python или Node. В репозиторий кладется обертка `scripts/repokit`, которая сама скачивает нужный бинарь под ОС и архитектуру из GitHub Releases в `~/.cache/repokit/<version>/` и сверяет `SHA256SUMS.txt`.
 
-- `repokit init`: определяет стек проекта и создает стартовые `.repokit.toml`, `AGENTS.md`, `CLAUDE.md`, агентские Stop-хуки и `docs/CODEMAP.md`.
-- `repokit audit`: неблокирующий чеклист пробелов в гигиене репозитория (доки, доменные `AGENTS.md`, хуки, CI, правила `arch_lint` и лимит на god-файлы).
-- `repokit codemap [--check]`: генерирует компактный `docs/CODEMAP.md` по явному allowlist директорий (модули, экспортируемые символы, граф зависимостей модулей, React-роуты, UI-примитивы, CSS-токены, HTTP API из OpenAPI и Go mux, таблицы из SQL-миграций, переменные из `.env.example`, скрипты `package.json`, ADR).
-- `repokit doc-lint`: проверяет лимит строк `AGENTS.md`, относительные ссылки, пути в бэктиках, запрет `file:line` и якоря `anchors` в YAML front-matter по живому `tree-sitter` индексу.
-- `repokit arch-lint`: проверяет запрещенные импорты между модулями, запрещенные шаблоны и бюджет строк на файл (`[arch_lint.file_size]` с храповиком `allow_max` против god-файлов).
-- `repokit check`: запускает `codemap --check`, `doc-lint` и `arch-lint` одним вызовом (обычно ~0.1с).
-- `repokit sync`: перегенерирует `CODEMAP.md` и сразу прогоняет `doc-lint` и `arch-lint`.
-- `repokit impact [--base <ref>]`: показывает задетые модули, транзитивный blast radius по графу зависимостей, задетые фронт-потребители API и документы для проверки.
-- `repokit symbols <query>`: поиск символов по живому индексу без LSP.
-- `repokit doctor`: проверка обязательных и опциональных локальных инструментов из `.repokit.toml`.
+## Быстрое подключение к репозиторию
 
-## Подключение к проекту без ручной установки
-
-Скопируйте [wrapper/repokit](wrapper/repokit) в `scripts/repokit` вашего репозитория и создайте `.repokit.toml` в корне:
+1. Скачайте обертку в свой проект:
 
 ```sh
+mkdir -p scripts
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/main/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
+```
+
+2. Инициализируйте каркас (автодетект стека, `.repokit.toml`, `AGENTS.md`, `CLAUDE.md`, Stop-хуки для Claude/Codex и первый `docs/CODEMAP.md`):
+
+```sh
+./scripts/repokit init
+```
+
+3. Проверьте список рекомендаций и приведите в порядок сгенерированный `.repokit.toml`:
+
+```sh
+./scripts/repokit audit
 ./scripts/repokit sync
-./scripts/repokit check
 ```
 
-При первом запуске `scripts/repokit` скачивает нужную версию бинаря из GitHub Releases в `~/.cache/repokit/<version>/repokit`, проверяет SHA-256 и дальше запускает его локально из кэша. На машине разработчика и в CI не требуются Rust, Python или Node.
+После этого любой разработчик или агент делает `git clone` и сразу запускает `./scripts/repokit check` без ручной установки тулзы.
 
-## Минимальный `.repokit.toml`
+## Основные команды
 
-```toml
-[project]
-name = "my-service"
-summary = "Короткое описание сервиса"
+| Команда | Что делает | Когда вызывать |
+|---|---|---|
+| `./scripts/repokit init` | Определяет стек и создает стартовые `.repokit.toml`, `AGENTS.md`, `CLAUDE.md`, агентские Stop-хуки и `docs/CODEMAP.md` | Один раз при подключении к репо |
+| `./scripts/repokit sync` | Перегенерирует `docs/CODEMAP.md` и сразу запускает `doc-lint` + `arch-lint` | Перед коммитом после правок |
+| `./scripts/repokit check` | Проверяет актуальность `docs/CODEMAP.md`, `doc-lint` и `arch-lint` без записи файлов | В агентских Stop-хуках и в CI |
+| `./scripts/repokit audit` | Неблокирующий чеклист пробелов (наличие `AGENTS.md`, доменных `AGENTS.md`, хуков, CI, правил `arch_lint` и лимита god-файлов) | При настройке репо и раз в спринт |
+| `./scripts/repokit impact --base origin/main` | Показывает измененные модули, транзитивный blast radius по графу импортов, задетые фронт-потребители API и доки для ревью | Перед ревью и при крупных рефакторингах |
+| `./scripts/repokit symbols <query>` | Быстрый поиск символов по живому `tree-sitter` индексу | Когда нужно найти тип/функцию без LSP |
+| `./scripts/repokit doctor` | Проверяет обязательные и опциональные CLI-инструменты из `.repokit.toml` | При онбординге нового разработчика |
 
-[codemap]
-output = "docs/CODEMAP.md"
-include_dirs = ["cmd", "internal", "web/src"]
-exclude_patterns = ["_test.go", ".test.ts", ".test.tsx"]
-openapi = "web/openapi.json"
-migrations_dir = "migrations"
-adrs_dir = "docs/adr"
-env_file = ".env.example"
-package_json = "web/package.json"
+## Что проверяет `repokit check`
 
-[frontend]
-routes_file = "web/src/main.tsx"
-primitives_files = ["web/src/components/ui.tsx"]
-token_files = ["web/src/theme.css"]
-api_scan_dirs = ["web/src/api", "web/src/routes", "web/src/components"]
+- **Карта кода (`codemap --check`):** дерево модулей по явному allowlist, экспортируемые типы/интерфейсы/функции, граф зависимостей модулей, React-роуты, UI-примитивы, CSS-токены, связка `web -> API`, эндпоинты из OpenAPI и Go `http.ServeMux`, таблицы из SQL-миграций, имена переменных из `.env.example`, скрипты `package.json` и индекс ADR.
+- **Документация (`doc-lint`):** лимит строк для корневого и доменных `AGENTS.md`, битые относительные ссылки, битые пути к файлам в бэктиках, запрет `file:line` в прозе (эскейп `<!-- ref-line-ok -->`) и валидация YAML front-matter `anchors: [...]` по живому `tree-sitter` индексу.
+- **Архитектура и размер файлов (`arch-lint`):** запрещенные импорты между модулями, запрещенные regex-шаблоны (например, сырой `fetch(` или хардкод цветов в UI, эскейп `// arch-ok`) и бюджет строк на файл (`[arch_lint.file_size]`) с храповиком `allow_max` для существующих крупных файлов.
 
-[doc_lint]
-include = ["AGENTS.md", "README.md", "docs/**/*.md", "internal/*/AGENTS.md", "web/AGENTS.md"]
-max_agents_lines = 80
-max_domain_agents_lines = 45
+## Интеграция с CI
 
-[[arch_lint.rules]]
-name = "ui-components-no-routes"
-from = ["web/src/components/**"]
-forbid_imports = ["web/src/routes"]
-reason = "UI-компоненты не должны зависеть от страниц"
+### GitHub Actions
+
+```yaml
+jobs:
+  repokit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: ./scripts/repokit check
 ```
+
+### GitLab CI
+
+```yaml
+repokit:
+  image: alpine:3.21
+  script:
+    - apk add --no-cache curl tar
+    - ./scripts/repokit check
+```
+
+## Интеграция с агентами (Claude Code и Codex)
+
+Команда `repokit init` автоматически создает Stop-хуки, которые проверяют `repokit check` за ~0.1с, если в рабочем дереве есть изменения:
+
+- `.claude/settings.json` (для Claude Code)
+- `.codex/hooks.json` (для Codex)
+
+В корневой `AGENTS.md` достаточно добавить две короткие строки:
+
+```markdown
+- Начинай с [docs/CODEMAP.md](docs/CODEMAP.md): карта модулей, зависимостей, UI-роутов, токенов, API и таблиц БД.
+- Перед коммитом запусти `./scripts/repokit sync` (обновляет `docs/CODEMAP.md` и проверяет `doc-lint` + `arch-lint`).
+```
+
+## Примеры `.repokit.toml`
+
+Готовые шаблоны под разные стеки лежат в [examples/](examples/):
+
+- [examples/go-ts.toml](examples/go-ts.toml): Go backend + React/Vite SPA + PostgreSQL + OpenAPI + ADR.
+- [examples/python-tsx.toml](examples/python-tsx.toml): Python API + React/Expo frontend.
+- [examples/rust-ts.toml](examples/rust-ts.toml): Rust workspace/crates + TypeScript клиенты/воркеры + SQL.
+
+## Обновление версии в проекте
+
+Поменяйте тег в строке `REPOKIT_VERSION` внутри `scripts/repokit` вашего проекта. При следующем запуске обертка сама скачает новую версию в кэш и проверит `SHA256SUMS.txt`.
 
 ## Сборка из исходников
 
 ```sh
 cargo test
+cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
