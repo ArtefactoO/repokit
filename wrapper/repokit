@@ -1,0 +1,55 @@
+#!/bin/sh
+# Self-bootstrapping wrapper for repokit (no manual install required).
+set -eu
+
+REPOKIT_REPO="${REPOKIT_REPO:-ArtefactoO/repokit}"
+REPOKIT_VERSION="${REPOKIT_VERSION:-v0.1.0}"
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/repokit/${REPOKIT_VERSION}"
+
+os="$(uname -s)"
+arch="$(uname -m)"
+case "${os}:${arch}" in
+  Darwin:arm64)  target="aarch64-apple-darwin" ;;
+  Darwin:x86_64) target="x86_64-apple-darwin" ;;
+  Linux:x86_64)  target="x86_64-unknown-linux-musl" ;;
+  Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-musl" ;;
+  *)
+    echo "repokit wrapper: unsupported platform ${os}/${arch}" >&2
+    exit 1
+    ;;
+esac
+
+bin="${CACHE_BASE}/repokit"
+if [ ! -x "$bin" ]; then
+  mkdir -p "$CACHE_BASE"
+  archive="repokit-${target}.tar.gz"
+  base_url="https://github.com/${REPOKIT_REPO}/releases/download/${REPOKIT_VERSION}"
+  tmp_dir="$(mktemp -d "${CACHE_BASE}/.dl.XXXXXX")"
+  trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+
+  curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
+
+  expected="$(awk -v f="$archive" '$2 == f { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
+  if [ -z "$expected" ]; then
+    echo "repokit wrapper: checksum for ${archive} not found in SHA256SUMS.txt" >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "${tmp_dir}/${archive}" | awk '{print $1}')"
+  else
+    actual="$(shasum -a 256 "${tmp_dir}/${archive}" | awk '{print $1}')"
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "repokit wrapper: checksum mismatch for ${archive}" >&2
+    exit 1
+  fi
+
+  tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
+  mv -f "${tmp_dir}/repokit" "$bin"
+  chmod +x "$bin"
+  rm -rf "$tmp_dir"
+  trap - EXIT HUP INT TERM
+fi
+
+exec "$bin" "$@"

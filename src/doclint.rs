@@ -1,0 +1,392 @@
+use crate::config::Config;
+use crate::indexer::RepoIndex;
+use globset::{Glob, GlobSetBuilder};
+use regex::Regex;
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+#[derive(Debug)]
+pub struct LintIssue {
+    pub file: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+const LINE_REF_ESCAPE: &str = "<!-- ref-line-ok -->";
+
+pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
+    let files = collect_doc_files(root, &cfg.doc_lint.include)?;
+    let line_ref_re = Regex::new(
+        r"[\w./-]+\.(?:go|rs|py|tsx|ts|jsx|js|sql|json|yaml|yml|toml|sh|md):(?:\d+)(?:-\d+)?",
+    )
+    .map_err(|e| e.to_string())?;
+    let md_link_re = Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").map_err(|e| e.to_string())?;
+    let backtick_re = Regex::new(r"`([^`\n]+)`").map_err(|e| e.to_string())?;
+
+    let top_dirs: std::collections::BTreeSet<String> = fs::read_dir(root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+
+    let mut issues = Vec::new();
+
+    for path in &files {
+        let rel = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let Ok(content) = fs::read_to_string(path) else {
+            issues.push(LintIssue {
+                file: rel,
+                code: "read_error",
+                message: "cannot read file".to_string(),
+            });
+            continue;
+        };
+
+        // Line budget for AGENTS.md files prevents unbounded bloat
+        let line_count = content.lines().count();
+        if rel == "AGENTS.md" {
+            if let Some(limit) = cfg.doc_lint.max_agents_lines {
+                if line_count > limit {
+                    issues.push(LintIssue {
+                        file: rel.clone(),
+                        code: "agents_bloat",
+                        message: format!(
+                            "root AGENTS.md has {line_count} lines (budget: {limit}); move details to domain docs or ADR"
+                        ),
+                    });
+                }
+            }
+        } else if rel.ends_with("/AGENTS.md") {
+            if let Some(limit) = cfg.doc_lint.max_domain_agents_lines {
+                if line_count > limit {
+                    issues.push(LintIssue {
+                        file: rel.clone(),
+                        code: "agents_bloat",
+                        message: format!(
+                            "domain AGENTS.md has {line_count} lines (budget: {limit}); keep only local invariants and commands"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let (anchors, body_start_line) = parse_frontmatter_anchors(&content);
+
+        if cfg.doc_lint.check_anchors {
+            for anchor in anchors {
+                let normalized = anchor.split('(').next().unwrap_or(&anchor).trim();
+                if !normalized.is_empty() && !index.symbol_names.contains(normalized) {
+                    issues.push(LintIssue {
+                        file: rel.clone(),
+                        code: "broken_anchor",
+                        message: format!(
+                            "anchor `{anchor}` not found in live tree-sitter symbol index"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let mut in_fence = false;
+        for (idx, line) in content.lines().enumerate() {
+            let line_no = idx + 1;
+            if line_no < body_start_line {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+
+            if cfg.doc_lint.forbid_line_refs && !line.contains(LINE_REF_ESCAPE) {
+                for m in line_ref_re.find_iter(line) {
+                    issues.push(LintIssue {
+                        file: rel.clone(),
+                        code: "line_ref",
+                        message: format!(
+                            "line {line_no}: `{}` — reference symbol instead of line number (escape: {LINE_REF_ESCAPE})",
+                            m.as_str()
+                        ),
+                    });
+                }
+            }
+
+            if cfg.doc_lint.check_relative_links {
+                for cap in md_link_re.captures_iter(line) {
+                    let raw_target = cap[1].trim();
+                    let target = raw_target
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c| c == '<' || c == '>');
+                    if target.is_empty()
+                        || target.starts_with("http://")
+                        || target.starts_with("https://")
+                        || target.starts_with("mailto:")
+                        || target.starts_with('#')
+                    {
+                        continue;
+                    }
+                    let path_part = target.split('#').next().unwrap_or(target);
+                    if path_part.is_empty() {
+                        continue;
+                    }
+                    let resolved = path.parent().unwrap_or(root).join(path_part);
+                    if !resolved.exists() {
+                        issues.push(LintIssue {
+                            file: rel.clone(),
+                            code: "broken_link",
+                            message: format!(
+                                "line {line_no}: relative link `{target}` does not exist"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if cfg.doc_lint.check_backtick_paths && !line.contains("<!-- path-ok -->") {
+                for cap in backtick_re.captures_iter(line) {
+                    let token = cap[1].trim();
+                    if let Some(candidate) = extract_repo_path_candidate(token, &top_dirs) {
+                        let exists_from_root = root.join(candidate).exists();
+                        let exists_from_doc =
+                            path.parent().is_some_and(|p| p.join(candidate).exists());
+                        if !exists_from_root && !exists_from_doc {
+                            issues.push(LintIssue {
+                                file: rel.clone(),
+                                code: "broken_path",
+                                message: format!(
+                                    "line {line_no}: path `{token}` does not exist in repo"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        println!(
+            "doc-lint: {} doc(s) ok (symbols indexed: {}) ✓",
+            files.len(),
+            index.symbol_names.len()
+        );
+        return Ok(());
+    }
+
+    for iss in &issues {
+        eprintln!("  [{}] {}: {}", iss.code, iss.file, iss.message);
+    }
+    Err(format!("doc-lint found {} issue(s)", issues.len()))
+}
+
+fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, String> {
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let glob = Glob::new(pat).map_err(|e| format!("invalid doc_lint glob `{pat}`: {e}"))?;
+        builder.add(glob);
+    }
+    let set = builder.build().map_err(|e| e.to_string())?;
+
+    let mut out = Vec::new();
+    for entry in WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !matches!(name.as_ref(), ".git" | "node_modules" | "target" | "dist")
+        })
+    {
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if set.is_match(&rel_str) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_frontmatter_anchors(content: &str) -> (Vec<String>, usize) {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return (Vec::new(), 1);
+    }
+    let mut end_idx = None;
+    for (i, l) in lines.iter().enumerate().skip(1) {
+        if l.trim() == "---" {
+            end_idx = Some(i);
+            break;
+        }
+    }
+    let Some(end) = end_idx else {
+        return (Vec::new(), 1);
+    };
+
+    let mut anchors = Vec::new();
+    let mut in_anchors_list = false;
+    for line in &lines[1..end] {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("anchors:") {
+            let rest = rest.trim();
+            if rest.starts_with('[') && rest.ends_with(']') {
+                in_anchors_list = false;
+                let inner = &rest[1..rest.len() - 1];
+                for item in inner.split(',') {
+                    let s = item.trim().trim_matches(|c| c == '"' || c == '\'');
+                    if !s.is_empty() {
+                        anchors.push(s.to_string());
+                    }
+                }
+            } else if rest.is_empty() {
+                in_anchors_list = true;
+            }
+        } else if in_anchors_list {
+            if let Some(item) = t.strip_prefix("- ") {
+                let s = item.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !s.is_empty() {
+                    anchors.push(s.to_string());
+                }
+            } else if !t.is_empty() && !t.starts_with('#') {
+                in_anchors_list = false;
+            }
+        }
+    }
+
+    (anchors, end + 2)
+}
+
+fn extract_repo_path_candidate<'a>(
+    token: &'a str,
+    top_dirs: &std::collections::BTreeSet<String>,
+) -> Option<&'a str> {
+    if token.is_empty()
+        || token.contains(char::is_whitespace)
+        || token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("http://")
+        || token.starts_with("https://")
+        || token.contains('*')
+        || token.contains('{')
+        || token.contains('}')
+        || token.contains('<')
+        || token.contains('>')
+        || token.contains("..")
+        || token.contains(':')
+        || token.contains('?')
+        || token.contains('=')
+        || token.contains('$')
+    {
+        return None;
+    }
+    let clean = token.trim_end_matches('/');
+    let (first, rest) = clean.split_once('/')?;
+    if rest.is_empty() || !top_dirs.contains(first) {
+        return None;
+    }
+    Some(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_inline_and_block_anchors() {
+        let inline = "---\nanchors: [Server, Handler(), \"Config\"]\n---\nbody\n";
+        let (a, start) = parse_frontmatter_anchors(inline);
+        assert_eq!(a, vec!["Server", "Handler()", "Config"]);
+        assert_eq!(start, 4);
+
+        let block = "---\nanchors:\n  - Foo\n  - Bar\nother: 1\n---\nbody\n";
+        let (b, start2) = parse_frontmatter_anchors(block);
+        assert_eq!(b, vec!["Foo", "Bar"]);
+        assert_eq!(start2, 7);
+    }
+
+    #[test]
+    fn filters_backtick_path_candidates_precisely() {
+        let dirs: std::collections::BTreeSet<String> = ["internal", "web", "docs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            extract_repo_path_candidate("internal/api/api.go", &dirs),
+            Some("internal/api/api.go")
+        );
+        assert_eq!(
+            extract_repo_path_candidate("web/src/routes/", &dirs),
+            Some("web/src/routes")
+        );
+        // Non-repo paths, API routes, globs, MIME types are ignored
+        assert_eq!(extract_repo_path_candidate("/api/ws", &dirs), None);
+        assert_eq!(extract_repo_path_candidate("application/json", &dirs), None);
+        assert_eq!(extract_repo_path_candidate("internal/agent/*", &dirs), None);
+        assert_eq!(extract_repo_path_candidate("docs/01..31-*.md", &dirs), None);
+    }
+
+    #[test]
+    fn catches_all_doc_lint_violation_classes() {
+        let tmp = std::env::temp_dir().join(format!("repokit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("internal/api")).unwrap();
+        fs::write(
+            tmp.join("internal/api/api.go"),
+            "package api\ntype Server struct{}\n",
+        )
+        .unwrap();
+
+        let bad_agents = "---\nanchors: [Server, GhostSymbol]\n---\n# Title\nSee [missing](no-such-file.md)\nAlso `internal/api/deleted.go` and internal/api/api.go:42\nline4\nline5\nline6\n";
+        fs::write(tmp.join("AGENTS.md"), bad_agents).unwrap();
+
+        let cfg = Config {
+            project: crate::config::ProjectConfig {
+                name: "test".into(),
+                summary: String::new(),
+            },
+            codemap: crate::config::CodemapConfig {
+                include_dirs: vec!["internal".into()],
+                ..Default::default()
+            },
+            frontend: Default::default(),
+            doc_lint: crate::config::DocLintConfig {
+                include: vec!["AGENTS.md".into()],
+                forbid_line_refs: true,
+                check_relative_links: true,
+                check_anchors: true,
+                check_backtick_paths: true,
+                max_agents_lines: Some(5),
+                max_domain_agents_lines: Some(5),
+            },
+            arch_lint: Default::default(),
+            impact: Default::default(),
+            doctor: Default::default(),
+        };
+        let idx = crate::indexer::build_index(&tmp, &cfg.codemap).unwrap();
+        let err = run_doc_lint(&tmp, &cfg, &idx).unwrap_err();
+        // Should catch all 5: agents_bloat, broken_anchor, broken_link, broken_path, line_ref
+        assert!(err.contains("5 issue(s)"), "unexpected error: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
