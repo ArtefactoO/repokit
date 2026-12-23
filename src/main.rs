@@ -1,4 +1,5 @@
 mod archlint;
+mod audit;
 mod codemap;
 mod config;
 mod deps;
@@ -8,6 +9,7 @@ mod extractors;
 mod frontend;
 mod impact;
 mod indexer;
+mod init;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -17,7 +19,7 @@ use std::process::ExitCode;
 #[command(
     name = "repokit",
     version,
-    about = "Universal polyglot codemap, doc-lint, arch-lint, impact, symbol search, and dev doctor"
+    about = "Universal polyglot codemap, doc-lint, arch-lint, audit, init, impact, symbol search, and dev doctor"
 )]
 struct Cli {
     /// Path to .repokit.toml (defaults to searching current and parent dirs)
@@ -30,6 +32,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Auto-detect stack and bootstrap .repokit.toml, AGENTS.md, hooks, and CODEMAP.md
+    Init {
+        /// Overwrite existing .repokit.toml
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate or verify the repository CODEMAP.md
     Codemap {
         /// Fail with non-zero exit if the file on disk differs from generated output
@@ -41,12 +49,14 @@ enum Commands {
     },
     /// Validate documentation links, line-ref rules, AGENTS.md budgets, and live code anchors
     DocLint,
-    /// Enforce architectural import boundaries and forbidden code patterns
+    /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
     ArchLint,
     /// Run all CI checks in one shot: codemap --check + doc-lint + arch-lint
     Check,
     /// Regenerate CODEMAP.md and immediately run doc-lint + arch-lint
     Sync,
+    /// Non-blocking checklist of missing repo hygiene, AGENTS.md coverage, hooks, and CI
+    Audit,
     /// Show changed modules, downstream blast radius, frontend consumers, and docs to review
     Impact {
         /// Git base ref for diff (e.g. origin/main)
@@ -75,10 +85,26 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Init { force } = cli.command {
+        let root = std::env::current_dir().map_err(|e| format!("cannot get cwd: {e}"))?;
+        init::run_init(&root, force)?;
+        let cfg_path = root.join(".repokit.toml");
+        if cfg_path.is_file() {
+            let cfg = config::load_config(&cfg_path)?;
+            let index = indexer::build_index(&root, &cfg.codemap)?;
+            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, false)?;
+            println!();
+            audit::run_audit(&root, &cfg, &index)?;
+        }
+        return Ok(());
+    }
+
     let (root, cfg_path) = config::find_repo_root(cli.config.as_deref())?;
     let cfg = config::load_config(&cfg_path)?;
 
     match cli.command {
+        Commands::Init { .. } => unreachable!(),
         Commands::Codemap { check, output } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
@@ -133,6 +159,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err(format!("sync failed: {}", failed.join(", ")));
             }
             Ok(())
+        }
+        Commands::Audit => {
+            let index = indexer::build_index(&root, &cfg.codemap)?;
+            audit::run_audit(&root, &cfg, &index)
         }
         Commands::Impact { base } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;

@@ -21,7 +21,7 @@ pub fn run_arch_lint(
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
 ) -> Result<(), String> {
-    if cfg.rules.is_empty() {
+    if cfg.rules.is_empty() && cfg.file_size.is_none() {
         println!("arch-lint: no rules configured ✓");
         return Ok(());
     }
@@ -105,8 +105,90 @@ pub fn run_arch_lint(
         }
     }
 
+    // God-file size budget check with per-file ratchet (allow_max)
+    if let Some(fs_cfg) = &cfg.file_size {
+        if fs_cfg.max_lines > 0 {
+            let mut seen_allowed = std::collections::BTreeSet::new();
+            for inc in &codemap_cfg.include_dirs {
+                let base = root.join(inc);
+                if !base.exists() {
+                    continue;
+                }
+                for entry in WalkDir::new(&base)
+                    .sort_by_file_name()
+                    .into_iter()
+                    .flatten()
+                {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let ext = entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
+                        continue;
+                    }
+                    let Ok(rel_path) = entry.path().strip_prefix(root) else {
+                        continue;
+                    };
+                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                    if codemap_cfg
+                        .exclude_patterns
+                        .iter()
+                        .chain(fs_cfg.exclude_patterns.iter())
+                        .any(|p| rel.contains(p.as_str()))
+                    {
+                        continue;
+                    }
+                    let Ok(src) = fs::read_to_string(entry.path()) else {
+                        continue;
+                    };
+                    let lines = src.lines().count();
+                    let ceiling = match fs_cfg.allow_max.get(&rel) {
+                        Some(&allowed) => {
+                            seen_allowed.insert(rel.clone());
+                            allowed
+                        }
+                        None => fs_cfg.max_lines,
+                    };
+                    if lines > ceiling {
+                        violations.push(ArchViolation {
+                            rule: "file-size".to_string(),
+                            file: rel,
+                            line: lines,
+                            detail: format!(
+                                "{lines} lines exceeds budget {ceiling} (default max_lines: {})",
+                                fs_cfg.max_lines
+                            ),
+                            reason: "split large god-file into focused modules".to_string(),
+                        });
+                    }
+                }
+            }
+            for allowed_file in fs_cfg.allow_max.keys() {
+                if !seen_allowed.contains(allowed_file) && !root.join(allowed_file).exists() {
+                    violations.push(ArchViolation {
+                        rule: "file-size".to_string(),
+                        file: allowed_file.clone(),
+                        line: 1,
+                        detail: "stale entry in arch_lint.file_size.allow_max (file removed)"
+                            .to_string(),
+                        reason: "remove obsolete ratchet entry from .repokit.toml".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     if violations.is_empty() {
-        println!("arch-lint: {} rule(s) ok ✓", cfg.rules.len());
+        let size_note = cfg
+            .file_size
+            .as_ref()
+            .map(|f| format!(" + file_size<={}", f.max_lines))
+            .unwrap_or_default();
+        println!("arch-lint: {} rule(s){size_note} ok ✓", cfg.rules.len());
         return Ok(());
     }
 
@@ -163,9 +245,39 @@ mod tests {
                 allow_files: vec![],
                 reason: "agent runs on router, not DB".into(),
             }],
+            file_size: None,
         };
         let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps).unwrap_err();
         assert!(err.contains("1 violation"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_file_size_budget_with_ratchet() {
+        let tmp = std::env::temp_dir().join(format!("repokit-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/ok.go"), "package s\n".repeat(10)).unwrap();
+        fs::write(tmp.join("src/legacy.go"), "package s\n".repeat(25)).unwrap();
+        fs::write(tmp.join("src/god.go"), "package s\n".repeat(20)).unwrap();
+
+        let mut allow_max = std::collections::BTreeMap::new();
+        allow_max.insert("src/legacy.go".to_string(), 25);
+
+        let cfg = ArchLintConfig {
+            rules: vec![],
+            file_size: Some(crate::config::FileSizeConfig {
+                max_lines: 15,
+                exclude_patterns: vec![],
+                allow_max,
+            }),
+        };
+        let cm = CodemapConfig {
+            include_dirs: vec!["src".into()],
+            ..Default::default()
+        };
+        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default()).unwrap_err();
+        assert!(err.contains("1 violation"), "unexpected: {err}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

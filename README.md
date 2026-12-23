@@ -4,9 +4,11 @@
 
 ## Возможности
 
+- `repokit init`: определяет стек проекта и создает стартовые `.repokit.toml`, `AGENTS.md`, `CLAUDE.md`, агентские Stop-хуки и `docs/CODEMAP.md`.
+- `repokit audit`: неблокирующий чеклист пробелов в гигиене репозитория (доки, доменные `AGENTS.md`, хуки, CI, правила `arch_lint` и лимит на god-файлы).
 - `repokit codemap [--check]`: генерирует компактный `docs/CODEMAP.md` по явному allowlist директорий (модули, экспортируемые символы, граф зависимостей модулей, React-роуты, UI-примитивы, CSS-токены, HTTP API из OpenAPI и Go mux, таблицы из SQL-миграций, переменные из `.env.example`, скрипты `package.json`, ADR).
 - `repokit doc-lint`: проверяет лимит строк `AGENTS.md`, относительные ссылки, пути в бэктиках, запрет `file:line` и якоря `anchors` в YAML front-matter по живому `tree-sitter` индексу.
-- `repokit arch-lint`: проверяет запрещенные импорты между модулями и запрещенные шаблоны (например, прямой `fetch(` в UI-компонентах).
+- `repokit arch-lint`: проверяет запрещенные импорты между модулями, запрещенные шаблоны и бюджет строк на файл (`[arch_lint.file_size]` с храповиком `allow_max` против god-файлов).
 - `repokit check`: запускает `codemap --check`, `doc-lint` и `arch-lint` одним вызовом (обычно ~0.1с).
 - `repokit sync`: перегенерирует `CODEMAP.md` и сразу прогоняет `doc-lint` и `arch-lint`.
 - `repokit impact [--base <ref>]`: показывает задетые модули, транзитивный blast radius по графу зависимостей, задетые фронт-потребители API и документы для проверки.

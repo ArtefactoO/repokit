@@ -137,6 +137,17 @@ impl Default for DocLintConfig {
 pub struct ArchLintConfig {
     #[serde(default)]
     pub rules: Vec<ArchRule>,
+    #[serde(default)]
+    pub file_size: Option<FileSizeConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FileSizeConfig {
+    pub max_lines: usize,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub allow_max: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Deserialize)]
