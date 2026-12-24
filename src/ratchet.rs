@@ -38,9 +38,17 @@ pub fn reductions(
     Ok(edits)
 }
 
-pub fn run(root: &Path, config_path: &Path, cfg: &Config, check: bool) -> Result<(), String> {
+pub fn run(
+    root: &Path,
+    config_path: &Path,
+    cfg: &Config,
+    check: bool,
+    quiet: bool,
+) -> Result<(), String> {
     let Some(size) = &cfg.arch_lint.file_size else {
-        println!("ratchet: no file-size budget configured");
+        if !quiet {
+            println!("ratchet: no file-size budget configured");
+        }
         return Ok(());
     };
     let edits: BTreeMap<_, _> = reductions(root, size)?
@@ -56,10 +64,12 @@ pub fn run(root: &Path, config_path: &Path, cfg: &Config, check: bool) -> Result
         })
         .collect();
     if edits.is_empty() {
-        println!("ratchet: allowances are up to date");
+        if !quiet {
+            println!("ratchet: allowances are up to date");
+        }
         return Ok(());
     }
-    for (file, lines) in &edits {
+    for (file, lines) in edits.iter().filter(|_| !quiet) {
         match lines {
             Some(lines) => println!("ratchet: {file}: {} -> {lines}", size.allow_max[file]),
             None => println!("ratchet: {file}: remove obsolete allowance"),

@@ -5,7 +5,7 @@ use crate::sql::{
     self, column_action, column_definition, has_top_level, skip, starts, table, top_level,
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -14,6 +14,7 @@ pub fn collect(
     cfg: &CodemapConfig,
     files: &BTreeSet<String>,
     base: Option<&str>,
+    brief: bool,
 ) -> Result<Vec<(String, Vec<String>)>, String> {
     let openapi = cfg.openapi.as_deref().filter(|path| files.contains(*path));
     let env = cfg.env_file.as_deref().filter(|path| files.contains(*path));
@@ -25,9 +26,6 @@ pub fn collect(
                 .is_some_and(|dir| sql::is_migration(path, dir))
         })
         .collect();
-    if openapi.is_none() && env.is_none() && migrations.is_empty() {
-        return Ok(Vec::new());
-    }
     let read = |path: &str| -> Result<_, String> {
         let old = match base {
             Some(commit)
@@ -86,7 +84,208 @@ pub fn collect(
             env_diff(old.as_deref().unwrap_or(""), new.as_deref().unwrap_or("")),
         ));
     }
+    if brief {
+        let mut dependencies = Vec::new();
+        for file in files.iter().filter(|file| {
+            let name = Path::new(file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            matches!(name, "go.mod" | "Cargo.toml" | "pyproject.toml")
+                || file.as_str() == "package.json"
+                || cfg.package_json.as_deref() == Some(file.as_str())
+        }) {
+            let (old, new) = read(file)?;
+            let previous = manifest(file, old.as_deref())?;
+            let current = manifest(file, new.as_deref())?;
+            for key in previous
+                .keys()
+                .chain(current.keys())
+                .collect::<BTreeSet<_>>()
+            {
+                let key_label = format!("{file}: {key}");
+                match (previous.get(key), current.get(key)) {
+                    (None, Some(value)) => {
+                        dependencies.push(format!("+ {key_label} {}", redact_urls(value)))
+                    }
+                    (Some(value), None) => {
+                        dependencies.push(format!("- {key_label} {}", redact_urls(value)))
+                    }
+                    (Some(a), Some(b)) if a != b => dependencies.push(format!(
+                        "~ {key_label} {} -> {}",
+                        redact_urls(a),
+                        redact_urls(b)
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        if !dependencies.is_empty() {
+            groups.push(("Dependencies".into(), dependencies));
+        }
+    }
     Ok(groups)
+}
+
+fn redact_urls(spec: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"<>{}\\|]+"#).unwrap()
+    });
+    URL.replace_all(spec, |hit: &regex::Captures<'_>| {
+        let (scheme, address) = hit[0].split_once("://").unwrap();
+        let authority_end = address.find(['/', '?', '#']).unwrap_or(address.len());
+        let (authority, suffix) = address.split_at(authority_end);
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let Some((path, query)) = suffix.split_once('?') else {
+            return format!("{scheme}://{host}{suffix}");
+        };
+        if path.contains('#') {
+            return format!("{scheme}://{host}{suffix}");
+        }
+        let (query, fragment) = query.split_once('#').map_or((query, ""), |(q, f)| (q, f));
+        let query = query
+            .split('&')
+            .map(|parameter| {
+                if let Some((name, _)) = parameter.split_once('=') {
+                    if sensitive_parameter(name) {
+                        return format!("{name}=<redacted>");
+                    }
+                }
+                parameter.to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let suffix = if fragment.is_empty() {
+            String::new()
+        } else {
+            format!("#{fragment}")
+        };
+        format!("{scheme}://{host}{path}?{query}{suffix}")
+    })
+    .into_owned()
+}
+
+fn sensitive_parameter(name: &str) -> bool {
+    let mut decoded = Vec::new();
+    let mut chars = name.bytes();
+    while let Some(byte) = chars.next() {
+        let byte = if byte == b'%' {
+            let Some(high) = chars.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            let Some(low) = chars.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            (high * 16 + low) as u8
+        } else {
+            byte
+        };
+        decoded.push(byte.to_ascii_lowercase());
+    }
+    matches!(
+        decoded.as_slice(),
+        b"token"
+            | b"key"
+            | b"secret"
+            | b"password"
+            | b"auth"
+            | b"access_token"
+            | b"sig"
+            | b"apikey"
+            | b"api_key"
+            | b"credential"
+    )
+}
+
+fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let mut deps = BTreeMap::new();
+    let Some(body) = body else { return Ok(deps) };
+    let invalid =
+        |err: &dyn std::fmt::Display| format!("invalid dependency manifest {file}: {err}");
+    match Path::new(file).file_name().and_then(|name| name.to_str()) {
+        Some("go.mod") => {
+            let mut in_require = false;
+            for line in body.lines().map(str::trim) {
+                let (code, comment) = line.split_once("//").unwrap_or((line, ""));
+                let fields: Vec<_> = code.split_whitespace().collect();
+                match fields.as_slice() {
+                    ["require", "("] => in_require = true,
+                    [")"] => in_require = false,
+                    [module, version]
+                        if in_require && !comment.trim_start().starts_with("indirect") =>
+                    {
+                        deps.insert(module.trim_matches('"').into(), (*version).into());
+                    }
+                    ["require", module, version]
+                        if !comment.trim_start().starts_with("indirect") =>
+                    {
+                        deps.insert(module.trim_matches('"').into(), (*version).into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("Cargo.toml") => {
+            let document: toml::Value = toml::from_str(body).map_err(|err| invalid(&err))?;
+            for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = document.get(kind).and_then(toml::Value::as_table) {
+                    deps.extend(table.iter().map(|(name, spec)| {
+                        (
+                            format!("{kind}/{name}"),
+                            spec.as_str()
+                                .map_or_else(|| spec.to_string(), str::to_owned),
+                        )
+                    }));
+                }
+            }
+        }
+        Some("pyproject.toml") => {
+            let document: toml::Value = toml::from_str(body).map_err(|err| invalid(&err))?;
+            let package = regex::Regex::new(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$").unwrap();
+            let canonical = regex::Regex::new(r"[-_.]+").unwrap();
+            let mut requirements = BTreeMap::new();
+            if let Some(items) = document
+                .get("project")
+                .and_then(|project| project.get("dependencies"))
+                .and_then(toml::Value::as_array)
+            {
+                for item in items.iter().filter_map(toml::Value::as_str) {
+                    if let Some(parts) = package.captures(item) {
+                        let name = canonical.replace_all(&parts[1], "-").to_ascii_lowercase();
+                        let version = parts.get(2).unwrap().as_str().trim();
+                        requirements
+                            .entry(name)
+                            .or_insert_with(BTreeSet::new)
+                            .insert(version);
+                    }
+                }
+            }
+            return Ok(requirements
+                .into_iter()
+                .map(|(name, specs)| {
+                    let versions = specs
+                        .into_iter()
+                        .map(|spec| if spec.is_empty() { "*" } else { spec })
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    (name, versions)
+                })
+                .collect());
+        }
+        _ => {
+            let document: Value = serde_json::from_str(body).map_err(|err| invalid(&err))?;
+            for kind in ["dependencies", "devDependencies"] {
+                if let Some(table) = document[kind].as_object() {
+                    deps.extend(table.iter().filter_map(|(name, spec)| {
+                        Some((format!("{kind}/{name}"), spec.as_str()?.to_owned()))
+                    }));
+                }
+            }
+        }
+    }
+    Ok(deps)
 }
 
 fn sql_changes(src: &str) -> BTreeSet<String> {

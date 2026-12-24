@@ -186,10 +186,85 @@ pub fn build_dep_graph(
     cfg: &CodemapConfig,
     index: &RepoIndex,
 ) -> Result<DepGraph, String> {
-    let go_module = read_go_module(root);
-    let known_modules: BTreeSet<String> = index.modules.keys().cloned().collect();
+    let files = cfg.include_dirs.iter().flat_map(|dir| {
+        WalkDir::new(root.join(dir))
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|entry| {
+                let name = entry.file_name().to_string_lossy();
+                !(entry.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
+            })
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_file())
+            .filter_map(|entry| {
+                entry
+                    .path()
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+            })
+    });
+    let known = index.modules.keys().cloned().collect();
+    let module = fs::read_to_string(root.join("go.mod")).ok();
+    graph_from_files(
+        root,
+        files.filter(|file| {
+            matches!(
+                crate::sources::extension(file),
+                "go" | "ts" | "tsx" | "mts" | "py" | "rs"
+            ) && !excluded(file, cfg)
+        }),
+        &known,
+        module.as_deref().and_then(go_module),
+        |path| fs::read_to_string(root.join(path)).ok(),
+    )
+}
 
-    let go_imp_re = Regex::new(r#""([^"]+)""#).map_err(|e| e.to_string())?;
+pub fn module_dir(file: &str) -> &str {
+    crate::gitdiff::repo_path(
+        Path::new(file)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or(""),
+    )
+}
+
+fn excluded(file: &str, cfg: &CodemapConfig) -> bool {
+    cfg.exclude_patterns
+        .iter()
+        .any(|pattern| file.contains(pattern))
+}
+
+pub fn affected_graph(
+    root: &Path,
+    files: &BTreeSet<String>,
+    cfg: &CodemapConfig,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<DepGraph, String> {
+    let known = files
+        .iter()
+        .map(|file| module_dir(file).to_owned())
+        .collect();
+    let module = read("go.mod");
+    graph_from_files(
+        root,
+        files
+            .iter()
+            .filter(|file| crate::impact::is_test_path(file) || !excluded(file, cfg))
+            .cloned(),
+        &known,
+        module.as_deref().and_then(go_module),
+        read,
+    )
+}
+
+fn graph_from_files(
+    root: &Path,
+    files: impl IntoIterator<Item = String>,
+    known_modules: &BTreeSet<String>,
+    go_module: Option<&str>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<DepGraph, String> {
     let py_from_re =
         Regex::new(r"^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b").map_err(|e| e.to_string())?;
     let rs_use_re =
@@ -197,139 +272,107 @@ pub fn build_dep_graph(
 
     let mut graph = DepGraph::default();
 
-    for inc in &cfg.include_dirs {
-        let base = root.join(inc);
-        if !base.exists() {
+    for rel in files {
+        let ext = crate::sources::extension(&rel);
+        let from_mod = module_dir(&rel).to_owned();
+        let Some(src) = read(&rel) else {
+            if matches!(ext, "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs") {
+                graph.incomplete_ts_modules.insert(from_mod);
+            }
             continue;
-        }
-        for entry in WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !(e.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
-            })
-        {
-            let Ok(entry) = entry else { continue };
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(rel_path) = path.strip_prefix(root) else {
-                continue;
-            };
-            let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if cfg
-                .exclude_patterns
-                .iter()
-                .any(|p| rel.contains(p.as_str()))
-            {
-                continue;
-            }
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
-                continue;
-            }
-            let from_mod = rel_path
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ".".to_string());
-            let Ok(src) = fs::read_to_string(path) else {
-                if matches!(ext, "ts" | "tsx" | "mts") {
-                    graph.incomplete_ts_modules.insert(from_mod);
+        };
+        let targets: Vec<(usize, String)> = match ext {
+            "go" => extract_go_imports(&src, go_module)?,
+            "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => {
+                let (targets, incomplete) =
+                    extract_ts_imports(root, &root.join(&rel), &src, ext, known_modules)?;
+                if incomplete {
+                    graph.incomplete_ts_modules.insert(from_mod.clone());
                 }
-                continue;
-            };
+                targets
+            }
+            "py" => extract_py_imports(&src, &py_from_re, known_modules),
+            "rs" => extract_rs_imports(&from_mod, &src, &rs_use_re, known_modules),
+            _ => Vec::new(),
+        };
 
-            let targets: Vec<(usize, String)> = match ext {
-                "go" => extract_go_imports(&src, go_module.as_deref(), &go_imp_re),
-                "ts" | "tsx" | "mts" => {
-                    let (targets, incomplete) =
-                        extract_ts_imports(root, path, &src, ext, &known_modules)?;
-                    if incomplete {
-                        graph.incomplete_ts_modules.insert(from_mod.clone());
-                    }
-                    targets
-                }
-                "py" => extract_py_imports(&src, &py_from_re, &known_modules),
-                "rs" => extract_rs_imports(&from_mod, &src, &rs_use_re, &known_modules),
-                _ => Vec::new(),
-            };
-
-            for (line, target_mod) in targets {
-                if target_mod == from_mod || !known_modules.contains(&target_mod) {
-                    continue;
-                }
-                graph.file_imports.push(FileImport {
-                    file: rel.clone(),
-                    from_module: from_mod.clone(),
-                    target_module: target_mod.clone(),
-                    line,
-                });
-                graph
-                    .module_deps
-                    .entry(from_mod.clone())
-                    .or_default()
-                    .insert(target_mod.clone());
-                graph
-                    .reverse_deps
-                    .entry(target_mod)
-                    .or_default()
-                    .insert(from_mod.clone());
+        for (line, target_mod) in targets {
+            if target_mod == from_mod || !known_modules.contains(&target_mod) {
+                continue;
             }
+            graph.file_imports.push(FileImport {
+                file: rel.clone(),
+                from_module: from_mod.clone(),
+                target_module: target_mod.clone(),
+                line,
+            });
+            graph
+                .module_deps
+                .entry(from_mod.clone())
+                .or_default()
+                .insert(target_mod.clone());
+            graph
+                .reverse_deps
+                .entry(target_mod)
+                .or_default()
+                .insert(from_mod.clone());
         }
     }
-
     Ok(graph)
 }
 
-fn read_go_module(root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(root.join("go.mod")).ok()?;
-    for line in raw.lines() {
-        if let Some(rest) = line.trim().strip_prefix("module ") {
-            return Some(rest.trim().trim_matches('"').to_string());
+fn go_module(raw: &str) -> Option<&str> {
+    raw.lines().find_map(|line| {
+        let code = line.split("//").next().unwrap_or(line).trim();
+        let rest = code.strip_prefix("module")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
         }
-    }
-    None
+        let token = rest.split_whitespace().next()?;
+        let unquoted = token.trim_matches(['"', '`']);
+        (!unquoted.is_empty()).then_some(unquoted)
+    })
 }
 
-fn extract_go_imports(src: &str, go_module: Option<&str>, imp_re: &Regex) -> Vec<(usize, String)> {
+fn extract_go_imports(src: &str, go_module: Option<&str>) -> Result<Vec<(usize, String)>, String> {
     let Some(module_prefix) = go_module else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let prefix_slash = format!("{module_prefix}/");
-    let mut out = Vec::new();
-    let mut in_import_block = false;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .map_err(|e| format!("tree-sitter go init failed: {e}"))?;
+    let Some(tree) = parser.parse(src, None) else {
+        return Ok(Vec::new());
+    };
 
-    for (idx, line) in src.lines().enumerate() {
-        let t = line.trim();
-        if t.starts_with("//") {
-            continue;
-        }
-        if t.starts_with("import (") {
-            in_import_block = true;
-            continue;
-        }
-        if in_import_block {
-            if t == ")" {
-                in_import_block = false;
-                continue;
-            }
-            if let Some(cap) = imp_re.captures(t) {
-                if let Some(rel) = cap[1].strip_prefix(&prefix_slash) {
-                    out.push((idx + 1, rel.to_string()));
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "import_spec" {
+            if let Some(path) = node.child_by_field_name("path") {
+                if let Ok(raw) = path.utf8_text(src.as_bytes()) {
+                    let import = raw.trim().trim_matches(['"', '`']);
+                    let module = if import == module_prefix {
+                        Some(".")
+                    } else {
+                        import.strip_prefix(&prefix_slash)
+                    };
+                    if let Some(module) = module {
+                        out.push((path.start_position().row + 1, module.to_owned()));
+                    }
                 }
             }
-        } else if t.starts_with("import ") {
-            if let Some(cap) = imp_re.captures(t) {
-                if let Some(rel) = cap[1].strip_prefix(&prefix_slash) {
-                    out.push((idx + 1, rel.to_string()));
-                }
-            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
-    out
+    Ok(out)
 }
 
 fn extract_ts_imports(
@@ -341,7 +384,14 @@ fn extract_ts_imports(
 ) -> Result<(Vec<(usize, String)>, bool), String> {
     let mut parser = Parser::new();
     parser
-        .set_language(&language_for_ext(ext).expect("TypeScript extension"))
+        .set_language(
+            &language_for_ext(match ext {
+                "js" | "mjs" | "cjs" => "ts",
+                "jsx" => "tsx",
+                ext => ext,
+            })
+            .expect("TypeScript extension"),
+        )
         .map_err(|e| e.to_string())?;
     let tree = parser
         .parse(src, None)
@@ -358,9 +408,11 @@ fn extract_ts_imports(
                 node.child_by_field_name("source")
             }
             "call_expression"
-                if node
-                    .child_by_field_name("function")
-                    .is_some_and(|fun| fun.kind() == "import") =>
+                if node.child_by_field_name("function").is_some_and(|fun| {
+                    fun.kind() == "import"
+                        || (matches!(ext, "js" | "jsx" | "mjs" | "cjs")
+                            && &src[fun.byte_range()] == "require")
+                }) =>
             {
                 node.child_by_field_name("arguments").and_then(|args| {
                     let mut cursor = args.walk();
@@ -412,7 +464,7 @@ fn extract_ts_imports(
         if known_modules.contains(&rel_str) {
             out.push((node.start_position().row + 1, rel_str));
         } else if let Some(dir) = Path::new(&rel_str).parent() {
-            let d = dir.to_string_lossy().replace('\\', "/");
+            let d = crate::gitdiff::repo_path(dir.to_str().unwrap_or("")).to_owned();
             if known_modules.contains(&d) {
                 out.push((node.start_position().row + 1, d));
             }
@@ -465,7 +517,7 @@ fn extract_rs_imports(
     out
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
+pub fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {

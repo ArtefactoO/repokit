@@ -343,6 +343,23 @@ pub fn run_codemap(
     output_override: Option<&str>,
     check: bool,
 ) -> Result<(), String> {
+    match codemap_status(root, cfg, index, deps, output_override, check)? {
+        Ok(status) => {
+            println!("{status}");
+            Ok(())
+        }
+        Err(issue) => Err(issue.detail),
+    }
+}
+
+pub fn codemap_status(
+    root: &Path,
+    cfg: &Config,
+    index: &RepoIndex,
+    deps: &DepGraph,
+    output_override: Option<&str>,
+    check: bool,
+) -> Result<Result<String, crate::report::ReportIssue>, String> {
     let rendered = render_codemap(root, cfg, index, deps)?;
     let out_rel = output_override.unwrap_or(&cfg.codemap.output);
     let out_path = root.join(out_rel);
@@ -350,15 +367,19 @@ pub fn run_codemap(
     if check {
         let existing = fs::read_to_string(&out_path).unwrap_or_default();
         if existing != rendered {
-            return Err(format!(
-                "{out_rel} is out of date. Run `repokit codemap` to regenerate."
-            ));
+            return Ok(Err(crate::report::ReportIssue {
+                source: "codemap",
+                rule: "stale".into(),
+                file: out_rel.into(),
+                line: 1,
+                detail: format!("{out_rel} is out of date. Run `repokit codemap` to regenerate."),
+                reason: String::new(),
+            }));
         }
-        println!(
+        return Ok(Ok(format!(
             "codemap: {out_rel} is up to date ({} bytes) ✓",
             rendered.len()
-        );
-        return Ok(());
+        )));
     }
 
     if let Some(parent) = out_path.parent() {
@@ -367,14 +388,13 @@ pub fn run_codemap(
     }
     crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-    println!(
+    Ok(Ok(format!(
         "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
         out_rel,
         rendered.len(),
         index.modules.len(),
         index.all_symbols.len()
-    );
-    Ok(())
+    )))
 }
 
 pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), String> {

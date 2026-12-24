@@ -19,7 +19,36 @@ fn replace_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
         Err(e) => return Err(e),
     };
-    let permissions = match fs::metadata(&path) {
+    replace_entry(&path, expected, false, write)
+}
+
+/// Replace the named report entry without following a final symlink.
+pub fn write_report(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_entry(path, None, true, |file| file.write_all(contents))
+}
+
+fn report_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "report destination must be a regular file",
+        ));
+    }
+    Ok(metadata)
+}
+
+fn replace_entry(
+    path: &Path,
+    expected: Option<&[u8]>,
+    report: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let permissions = match if report {
+        report_metadata(path)
+    } else {
+        fs::metadata(path)
+    } {
         Ok(info) => Some(info.permissions()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
@@ -45,11 +74,19 @@ fn replace_with(
         file.sync_all()?;
         drop(file);
         if let Some(expected) = expected {
-            if fs::read(&path)? != expected {
+            if fs::read(path)? != expected {
                 return Err(io::Error::other("target changed before replacement"));
             }
         }
-        fs::rename(&temporary, &path)
+        if report {
+            match report_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // rename replaces the directory entry, even if it changes to a symlink.
+        fs::rename(&temporary, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);

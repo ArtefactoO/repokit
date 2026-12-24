@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = Command::new("git")
@@ -20,6 +21,71 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(output.stdout)
+}
+
+pub fn read_blobs(root: &Path, ids: &BTreeSet<&str>) -> Result<BTreeMap<String, String>, String> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot run git cat-file: {err}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    // Drain stdout while supplying requests so neither pipe can block the other.
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for id in ids {
+                writeln!(stdin, "{id}")?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let result = child.wait_with_output();
+        let write_result = writer
+            .join()
+            .map_err(|_| "git cat-file input writer failed")?;
+        let output = result.map_err(|err| format!("cannot read git cat-file: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git cat-file: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        write_result.map_err(|err| format!("cannot send batch to git cat-file: {err}"))?;
+        Ok::<_, String>(output)
+    })?;
+    let mut rest = output.stdout.as_slice();
+    let mut blobs = BTreeMap::new();
+    for id in ids {
+        let end = rest
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .ok_or("missing git cat-file header")?;
+        let header =
+            std::str::from_utf8(&rest[..end]).map_err(|_| "invalid git cat-file header")?;
+        let mut fields = header.split_whitespace();
+        if fields.next() != Some(id) || fields.next() != Some("blob") {
+            return Err(format!("git cat-file did not return blob {id}"));
+        }
+        let size = fields
+            .next()
+            .and_then(|size| size.parse::<usize>().ok())
+            .ok_or("invalid git cat-file blob size")?;
+        rest = &rest[end + 1..];
+        if rest.get(size) != Some(&b'\n') {
+            return Err("truncated git cat-file blob".into());
+        }
+        if let Ok(text) = std::str::from_utf8(&rest[..size]) {
+            blobs.insert((*id).to_owned(), text.to_owned());
+        }
+        rest = &rest[size + 1..];
+    }
+    Ok(blobs)
 }
 
 pub fn repo_path(mut path: &str) -> &str {

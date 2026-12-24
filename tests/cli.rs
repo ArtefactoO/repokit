@@ -842,3 +842,12 @@ fn impact_shows_openapi_truncation_in_both_output_modes() {
         assert!(stdout.contains("... truncated"), "{stdout}");
     }
 }
+
+#[path = "wave2/cases.rs"]
+mod wave2;
+
+#[path = "wave2/review.rs"]
+mod wave2_review;
+
+#[path = "wave2/round2.rs"]
+mod wave2_round2;

@@ -156,6 +156,16 @@ pub struct ArchLintConfig {
     pub env_sync: Option<EnvSyncConfig>,
     #[serde(default)]
     pub duplicates: Option<DuplicateLintConfig>,
+    #[serde(default)]
+    pub test_hygiene: Option<crate::testhygiene::Config>,
+    #[serde(default)]
+    pub security: Option<crate::seclint::Config>,
+    #[serde(default)]
+    pub query_keys: Option<crate::querykeys::Config>,
+    #[serde(default)]
+    pub enum_sync: Vec<crate::enumsync::EnumSyncRule>,
+    #[serde(default)]
+    pub route_guards: Vec<crate::routeguards::RouteGuardRule>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +278,8 @@ pub struct ArchRule {
 pub struct ImpactConfig {
     #[serde(default)]
     pub doc_owners: Vec<DocOwner>,
+    #[serde(default)]
+    pub security_paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,7 +313,7 @@ fn default_max_symbols() -> usize {
     10
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -341,6 +353,7 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         }
     };
     normalize(&mut config.codemap.openapi);
+    normalize(&mut config.codemap.package_json);
     normalize(&mut config.codemap.env_file);
     normalize(&mut config.codemap.migrations_dir);
     if let Some(sql) = &mut config.arch_lint.sql_safety {

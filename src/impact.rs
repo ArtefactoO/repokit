@@ -4,8 +4,214 @@ use crate::docrefs::DocRefs;
 use crate::frontend::extract_api_consumers;
 use crate::gitdiff::Changes;
 use globset::{Glob, GlobSetBuilder};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum AffectedFormat {
+    #[default]
+    Raw,
+    Go,
+    Vitest,
+    Pytest,
+}
+
+pub fn run_affected(
+    root: &Path,
+    cfg: &Config,
+    base: Option<&str>,
+    format: AffectedFormat,
+) -> Result<(), String> {
+    let changes = Changes::collect(root, base)?;
+    if changes.files.is_empty() {
+        return Ok(());
+    }
+    let files: BTreeSet<_> = crate::sources::files(root, &cfg.codemap.include_dirs)
+        .into_iter()
+        .filter(|file| affected_language(file).is_some())
+        .collect();
+    let mut modules = BTreeMap::<String, BTreeSet<&str>>::new();
+    for file in &files {
+        modules
+            .entry(crate::deps::module_dir(file).into())
+            .or_default()
+            .insert(affected_language(file).unwrap());
+    }
+    let mut deps = crate::deps::affected_graph(root, &files, &cfg.codemap, |file| {
+        std::fs::read_to_string(root.join(file)).ok()
+    })?;
+    let dirs = crate::sources::include_paths(root, &cfg.codemap.include_dirs);
+    let in_scope = |file: &str| {
+        let path = Path::new(file);
+        affected_language(file).is_some()
+            && crate::sources::included(path)
+            && dirs.iter().any(|dir| path.starts_with(dir))
+    };
+    let mut original_files = BTreeSet::new();
+    if let Some(baseline) = changes.baseline.as_deref().filter(|_| {
+        changes
+            .files
+            .iter()
+            .any(|file| in_scope(file) && !root.join(file).is_file())
+    }) {
+        let entries = baseline_blobs(root, baseline, in_scope)?;
+        original_files.extend(
+            entries
+                .keys()
+                .filter(|file| file.as_str() != "go.mod")
+                .cloned(),
+        );
+        let blobs =
+            crate::gitdiff::read_blobs(root, &entries.values().map(String::as_str).collect())?;
+        let original = crate::deps::affected_graph(root, &original_files, &cfg.codemap, |file| {
+            entries.get(file).and_then(|oid| blobs.get(oid)).cloned()
+        })?;
+        for (target, dependents) in original.reverse_deps {
+            deps.reverse_deps
+                .entry(target)
+                .or_default()
+                .extend(dependents);
+        }
+    }
+    let manifests = cfg
+        .codemap
+        .package_json
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once("package.json"))
+        .filter(|file| root.join(file).is_file() || changes.files.contains(*file));
+    let packages: BTreeSet<_> = manifests.collect();
+    let mut seeds = BTreeSet::new();
+    for file in &changes.files {
+        let parent = Path::new(file)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("");
+        let dir = crate::gitdiff::repo_path(parent);
+        if files.contains(file) || original_files.contains(file) {
+            seeds.insert(dir.to_owned());
+        }
+        if packages.contains(file.as_str()) {
+            seeds.insert(dir.into());
+            if root.join(file).is_file() {
+                modules.entry(dir.into()).or_default().insert("ts");
+            }
+        }
+    }
+
+    let downstream = deps.transitive_dependents(&seeds);
+    for module in seeds.union(&downstream) {
+        let Some(langs) = modules.get(module) else {
+            continue;
+        };
+        match format {
+            AffectedFormat::Raw => println!("{module}"),
+            AffectedFormat::Go if langs.contains("go") => {
+                if module == "." {
+                    println!(".");
+                } else {
+                    println!("./{module}");
+                }
+            }
+            AffectedFormat::Vitest if langs.contains("ts") => println!("{module}"),
+            AffectedFormat::Pytest if langs.contains("py") => println!("{module}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn baseline_blobs(
+    root: &Path,
+    baseline: &str,
+    in_scope: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let tree = crate::gitdiff::git(root, &["ls-tree", "-r", "-z", baseline])?;
+    let mut entries = BTreeMap::new();
+    for record in tree
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let record = String::from_utf8_lossy(record);
+        let (meta, file) = record.split_once('\t').ok_or("invalid git ls-tree entry")?;
+        if file != "go.mod" && !in_scope(file) {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next();
+        let kind = fields.next();
+        if matches!(mode, Some("100644" | "100755")) && kind == Some("blob") {
+            let id = fields.next().ok_or("missing git ls-tree blob ID")?;
+            entries.insert(file.to_owned(), id.to_owned());
+        }
+    }
+    Ok(entries)
+}
+
+fn affected_language(file: &str) -> Option<&'static str> {
+    match crate::sources::extension(file) {
+        "go" => Some("go"),
+        "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => Some("ts"),
+        "py" => Some("py"),
+        "rs" => Some("rs"),
+        _ => None,
+    }
+}
+
+pub fn is_test_path(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    crate::testhygiene::is_test(file)
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || file
+            .split('/')
+            .any(|part| matches!(part, "tests" | "__tests__" | "e2e"))
+}
+
+fn coverage_signal(cfg: &Config, files: &BTreeSet<String>) -> Result<bool, String> {
+    if files.iter().any(|file| is_test_path(file)) {
+        return Ok(false);
+    }
+    let extra = crate::archlint::build_globset(&cfg.impact.security_paths)?;
+    Ok(files.iter().any(|file| {
+        cfg.codemap.openapi.as_deref() == Some(file)
+            || cfg
+                .codemap
+                .migrations_dir
+                .iter()
+                .chain(
+                    cfg.arch_lint
+                        .sql_safety
+                        .iter()
+                        .filter_map(|sql| sql.migrations_dir.as_ref()),
+                )
+                .any(|dir| crate::sql::is_migration(file, dir))
+            || extra.is_match(file)
+            || security_path(file)
+    }))
+}
+
+fn security_path(file: &str) -> bool {
+    file.split('/').any(|part| {
+        let stem = part.split('.').next().unwrap_or(part);
+        part == ".env"
+            || part.starts_with(".env.")
+            || matches!(part, "CODEOWNERS" | "SECURITY.md")
+            || stem.split(['-', '_']).any(|token| {
+                matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "auth"
+                        | "authz"
+                        | "authn"
+                        | "security"
+                        | "secrets"
+                        | "credentials"
+                        | "rbac"
+                        | "tls"
+                )
+            })
+    })
+}
 
 pub fn run_impact(
     root: &Path,
@@ -89,6 +295,7 @@ pub fn run_impact(
         &cfg.codemap,
         &changed_files,
         changes.baseline.as_deref(),
+        brief,
     )?;
     if brief {
         for file in changed_files.iter().chain(downstream.iter()) {
@@ -113,6 +320,9 @@ pub fn run_impact(
         list("Changed modules", &changed_modules, 20);
         list("Transitive blast radius", &downstream, 20);
         print_contracts(&contracts, true);
+        if coverage_signal(cfg, &changed_files)? {
+            println!("\n### Test Coverage Signal\n\nContract or security-sensitive files changed with no test files in the diff.");
+        }
         let mut critical = BTreeSet::new();
         if let Some(size) = &cfg.arch_lint.file_size {
             for file in &changed_files {

@@ -109,20 +109,27 @@ pub fn run_audit(
     );
 
     // 3. Agent Stop hooks & CI integration
-    let has_agy_hook = fs::read_to_string(root.join(".agents/hooks.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
-    let has_claude_hook = fs::read_to_string(root.join(".claude/settings.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
-    let has_codex_hook = fs::read_to_string(root.join(".codex/hooks.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
+    let (missing, wrapper) = agent_hooks(root);
+    let label = if missing.is_empty() {
+        "All 3 agent Stop hooks wired (.agents, .claude, .codex)".into()
+    } else {
+        format!(
+            "Agent Stop hooks incomplete (missing: {})",
+            missing.join(", ")
+        )
+    };
     check(
-        has_agy_hook || has_claude_hook || has_codex_hook,
-        "Agent Stop hook wired (.agents/hooks.json, .claude/settings.json, or .codex/hooks.json)",
+        missing.is_empty(),
+        &label,
         "add Stop hooks running `repokit hook-stop` (or run `repokit init`)",
     );
+    if wrapper && !executable_wrapper(root) {
+        check(
+            false,
+            "Agent Stop hooks reference scripts/repokit",
+            "install scripts/repokit and make it executable",
+        );
+    }
 
     let has_ci_repokit = ci_mentions_repokit(root);
     check(
@@ -194,6 +201,9 @@ pub fn run_audit(
         ),
     );
 
+    let (unit, integration) = crate::testhygiene::pyramid(root, &cfg.codemap);
+    println!("  [INFO] Test pyramid: {unit} unit test file(s), {integration} integration/E2E test file(s)");
+
     println!("\naudit summary: {ok_count} ok, {todo_count} recommendation(s)");
     Ok(())
 }
@@ -215,4 +225,128 @@ fn ci_mentions_repokit(root: &Path) -> bool {
         }
     }
     false
+}
+
+fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
+    use serde_json::Value;
+
+    let mut missing = Vec::new();
+    let mut wrapper = false;
+    for (agent, path) in [
+        (".agents", ".agents/hooks.json"),
+        (".claude", ".claude/settings.json"),
+        (".codex", ".codex/hooks.json"),
+    ] {
+        let config: Value = fs::read_to_string(root.join(path))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let stop = if agent == ".agents" {
+            &config["repokit"]["Stop"]
+        } else {
+            &config["hooks"]["Stop"]
+        };
+        let groups = stop.as_array().into_iter().flatten();
+        let entries: Vec<_> = if agent == ".agents" {
+            groups.collect()
+        } else {
+            groups
+                .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+                .collect()
+        };
+        let mut wired = false;
+        for entry in entries {
+            if entry.get("type").is_some_and(|kind| kind != "command") {
+                continue;
+            }
+            if let Some(command) = entry["command"].as_str() {
+                for executable in shell_executables(command) {
+                    if Path::new(&executable)
+                        .file_name()
+                        .is_some_and(|name| name == "repokit")
+                    {
+                        wired = true;
+                        wrapper |=
+                            matches!(executable.as_str(), "scripts/repokit" | "./scripts/repokit")
+                                || (agent == ".agents" && executable == "../scripts/repokit");
+                    }
+                }
+            }
+        }
+        if !wired {
+            missing.push(agent);
+        }
+    }
+    (missing, wrapper)
+}
+
+// Read simple command positions without executing shell code or expanding variables.
+fn shell_executables(command: &str) -> Vec<String> {
+    fn record(words: &mut Vec<String>, commands: &mut Vec<String>) {
+        if let Some(executable) = words.iter().find(|word| {
+            !matches!(word.as_str(), "env" | "exec" | "command" | "--")
+                && !word.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+        }) {
+            commands.push(executable.to_owned());
+        }
+        words.clear();
+    }
+
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None | Some('"'), '\\') => {
+                if let Some(next) = chars.next().filter(|next| *next != '\n') {
+                    word.push(next);
+                }
+            }
+            (Some(_), _) => word.push(c),
+            (None, '#') if word.is_empty() => {
+                while chars.next_if(|next| *next != '\n').is_some() {}
+            }
+            (None, ';' | '&' | '|' | '\n') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                record(&mut words, &mut commands);
+            }
+            (None, c) if c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, _) => word.push(c),
+        }
+    }
+    if quote.is_none() {
+        if !word.is_empty() {
+            words.push(word);
+        }
+        record(&mut words, &mut commands);
+    }
+    commands
+}
+
+fn executable_wrapper(root: &Path) -> bool {
+    let Ok(meta) = fs::metadata(root.join("scripts/repokit")) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
 }

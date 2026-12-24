@@ -244,7 +244,7 @@ impl<'a> SchemaDiff<'a> {
             let new_schema = &new_content[media]["schema"];
             if old_schema.is_object()
                 && new_schema.is_object()
-                && old_schema["$ref"] != new_schema["$ref"]
+                && (old_schema.get("$ref").is_none() || old_schema["$ref"] != new_schema["$ref"])
             {
                 self.compare(
                     &format!("{name} {media}"),
@@ -342,23 +342,46 @@ impl<'a> SchemaDiff<'a> {
             }
         }
         for key in ["anyOf", "oneOf"] {
-            let a = variant_set(&old[key]);
-            let b = variant_set(&new[key]);
-            for (identity, variant) in &a {
-                if !b.contains_key(identity) {
-                    self.emit(format!(
-                        "- {name}.{key} variant {variant}",
-                        variant = variant_label(variant)
-                    ));
+            if old[key] == new[key] {
+                continue;
+            }
+            let mut a = variant_set(&old[key], key == "oneOf");
+            let mut b = variant_set(&new[key], key == "oneOf");
+            let exact: Vec<_> = a
+                .keys()
+                .filter(|key| b.contains_key(*key))
+                .cloned()
+                .collect();
+            for key in exact {
+                a.remove(&key);
+                b.remove(&key);
+            }
+            let discriminator = new["discriminator"]["propertyName"]
+                .as_str()
+                .or_else(|| old["discriminator"]["propertyName"].as_str());
+            loop {
+                let pairs = pair_variants(&a, &b, discriminator);
+                if pairs.is_empty() {
+                    break;
+                }
+                for (left, right) in pairs {
+                    let previous = a.remove(&left).unwrap();
+                    let current = b.remove(&right).unwrap();
+                    let label = variant_label(current);
+                    let location = format!("{name}.{key}[{label}]");
+                    // Keep a summary for edits outside the fields this diff tracks.
+                    let count = self.changes.len();
+                    self.compare(&location, previous, current, direction, depth + 1);
+                    if self.changes.len() == count {
+                        self.emit(format!("~ {location} variant changed"));
+                    }
                 }
             }
-            for (identity, variant) in &b {
-                if !a.contains_key(identity) {
-                    self.emit(format!(
-                        "+ {name}.{key} variant {variant}",
-                        variant = variant_label(variant)
-                    ));
-                }
+            for variant in a.values() {
+                self.emit(format!("- {name}.{key} variant {}", variant_label(variant)));
+            }
+            for variant in b.values() {
+                self.emit(format!("+ {name}.{key} variant {}", variant_label(variant)));
             }
         }
         self.compare_ordered(name, "allOf", old, new, direction, depth);
@@ -392,13 +415,127 @@ impl<'a> SchemaDiff<'a> {
     }
 }
 
-fn variant_set(value: &Value) -> BTreeMap<String, &Value> {
+type Variants<'a> = BTreeMap<(String, usize), &'a Value>;
+
+fn variant_set(value: &Value, multiset: bool) -> Variants<'_> {
+    let mut counts = BTreeMap::new();
     value
         .as_array()
         .into_iter()
         .flatten()
-        .map(|variant| (variant.to_string(), variant))
+        .map(|variant| {
+            let identity = variant_identity(variant);
+            let ordinal = if multiset {
+                let count = counts.entry(identity.clone()).or_insert(0);
+                *count += 1;
+                *count
+            } else {
+                0
+            };
+            ((identity, ordinal), variant)
+        })
         .collect()
+}
+
+fn variant_identity(variant: &Value) -> String {
+    fn normalize(value: &mut Value) {
+        match value {
+            Value::Object(object) => {
+                for (key, child) in object {
+                    normalize(child);
+                    if matches!(key.as_str(), "anyOf" | "oneOf" | "required" | "enum") {
+                        if let Some(items) = child.as_array_mut() {
+                            items.sort_by_cached_key(Value::to_string);
+                        }
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+
+    let mut normalized = variant.clone();
+    normalize(&mut normalized);
+    normalized.to_string()
+}
+
+fn pair_variants(
+    old: &Variants<'_>,
+    new: &Variants<'_>,
+    discriminator: Option<&str>,
+) -> Vec<((String, usize), (String, usize))> {
+    fn discriminator_value<'a>(item: &'a Value, property: Option<&str>) -> Option<&'a Value> {
+        let field = property.map_or(item, |property| &item["properties"][property]);
+        field.get("const").or_else(|| {
+            match property.and_then(|_| field["enum"].as_array())?.as_slice() {
+                [tag] => Some(tag),
+                _ => None,
+            }
+        })
+    }
+
+    fn compatible(a: &Value, b: &Value, discriminator: Option<&str>) -> bool {
+        a.is_object()
+            && b.is_object()
+            && a.get("$ref").is_none()
+            && b.get("$ref").is_none()
+            && (a["type"].is_null() || b["type"].is_null() || a["type"] == b["type"])
+            && (a["title"].is_null() || b["title"].is_null() || a["title"] == b["title"])
+            && match (
+                discriminator_value(a, discriminator),
+                discriminator_value(b, discriminator),
+            ) {
+                (Some(left), Some(right)) => left == right,
+                _ => true,
+            }
+    }
+
+    fn best<'a>(
+        item: &Value,
+        candidates: &'a Variants<'_>,
+        discriminator: Option<&str>,
+    ) -> Option<&'a (String, usize)> {
+        let properties = keys(&item["properties"]);
+        let identity_tag = discriminator_value(item, discriminator);
+        // A shared tag outranks a shared title, which outranks field overlap.
+        let title_weight = properties.len() + 1;
+        let tag_weight = title_weight * 2;
+        let mut best = None;
+        let mut score: Option<usize> = None;
+        for (identity, candidate) in candidates {
+            if !compatible(item, candidate, discriminator) {
+                continue;
+            }
+            let titled = item["title"].as_str().is_some() && item["title"] == candidate["title"];
+            let tagged = identity_tag.is_some()
+                && identity_tag == discriminator_value(candidate, discriminator);
+            let overlap = properties
+                .intersection(&keys(&candidate["properties"]))
+                .count();
+            let next =
+                usize::from(tagged) * tag_weight + usize::from(titled) * title_weight + overlap;
+            if Some(next) > score {
+                score = Some(next);
+                best = Some(identity);
+            } else if Some(next) == score {
+                best = None;
+            }
+        }
+        best
+    }
+    let mut pairs = Vec::new();
+    for (identity, item) in old {
+        if !item.is_object() || item.get("$ref").is_some() {
+            continue;
+        }
+        if let Some(other) = best(item, new, discriminator) {
+            if best(new[other], old, discriminator) == Some(identity) {
+                pairs.push((identity.clone(), other.clone()));
+            }
+        }
+    }
+    pairs
 }
 
 fn variant_label(variant: &Value) -> &str {
@@ -579,6 +716,134 @@ mod tests {
                 "~ $ref X.prefixItems[1]: #/components/schemas/B -> #/components/schemas/A",
             ]
         );
+    }
+
+    #[test]
+    fn inline_unions_report_field_changes_and_ignore_order() {
+        for union in ["oneOf", "anyOf"] {
+            let a = json!({"properties":{"kind":{"enum":["a","b"]},"old":{}}});
+            let b = json!({"properties":{"kind":{"enum":["a"]}},"required":["kind"]});
+            let other = json!({"type":"string"});
+            let doc = |variants| {
+                json!({"paths":{"/sample":{"post":{"requestBody":{"content":{
+                    "application/json":{"schema":{(union):variants}}
+                }}}}}})
+            };
+            let before = doc(vec![&a, &other]);
+            assert!(openapi_diff(&before, &doc(vec![&other, &a])).is_empty());
+            let diff = openapi_diff(&before, &doc(vec![&other, &b]));
+            for suffix in [".old [BREAKING]", ".kind [BREAKING]"] {
+                assert!(
+                    diff.iter().any(|change| change.ends_with(suffix)),
+                    "{diff:?}"
+                );
+            }
+            assert!(
+                diff.iter().any(|change| change.starts_with("+ required")
+                    && change.ends_with(".kind [BREAKING]")),
+                "{diff:?}"
+            );
+            assert!(
+                diff.iter()
+                    .any(|change| change.starts_with("~ narrowed enum")),
+                "{diff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn union_discriminator_pairs_edits_without_hiding_additions_or_removals() {
+        let variant = |kind, fields| json!({"properties":{"kind":{"const":kind},"data":{"properties":fields}}});
+        let before = variant("edit", json!({"changed":{},"removed":{}}));
+        let after = variant("edit", json!({"changed":{}}));
+        let dropped = variant("drop", json!({"changed":{}}));
+        let added = variant("add", json!({"changed":{}}));
+        let doc = |variants| {
+            json!({"components":{"schemas":{"Shape":{
+                "oneOf":variants,"discriminator":{"propertyName":"kind"}
+            }}}})
+        };
+        let diff = openapi_diff(&doc(vec![&before, &dropped]), &doc(vec![&added, &after]));
+        assert_eq!(
+            diff,
+            [
+                "- field Shape.oneOf[inline schema].data.removed [BREAKING]",
+                "- Shape.oneOf variant inline schema",
+                "+ Shape.oneOf variant inline schema",
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_union_reordering_does_not_change_variant_identity() {
+        let a = json!({"type":"string"});
+        let b = json!({"type":"boolean"});
+        let doc = |variants| {
+            json!({"components":{"schemas":{"Shape":{
+                "anyOf":[{"properties":{"nested":{"oneOf":variants}}}]
+            }}}})
+        };
+        assert!(openapi_diff(&doc(vec![&a, &b]), &doc(vec![&b, &a])).is_empty());
+    }
+
+    #[test]
+    fn union_pairs_with_zero_overlap_after_an_addition_or_another_match() {
+        let new_branch = json!({"type":"boolean"});
+        let stable = json!({"$ref":"#/components/schemas/Boolean"});
+        for union in ["oneOf", "anyOf"] {
+            let doc = |variants| {
+                json!({"paths":{"/sample":{"post":{"requestBody":{"content":{
+                    "application/json":{"schema":{(union):variants}}
+                }}}}}})
+            };
+            let a = json!({"type":"string","enum":["a","b"]});
+            let b = json!({"type":"string","enum":["a"]});
+            let diff = openapi_diff(
+                &doc(vec![&a, &stable]),
+                &doc(vec![&new_branch, &b, &stable]),
+            );
+            assert!(
+                diff.iter()
+                    .any(|change| change.starts_with("~ narrowed enum")
+                        && change.ends_with("[BREAKING]")),
+                "{diff:?}"
+            );
+
+            let primary = json!({"title":"Primary","properties":{"shared":{},"old":{}}});
+            let primary_new = json!({"title":"Primary","properties":{"shared":{},"new":{}}});
+            let fallback = json!({"properties":{"shared":{}}});
+            let fallback_new = json!({"properties":{"different":{}}});
+            let diff = openapi_diff(
+                &doc(vec![&primary, &fallback]),
+                &doc(vec![&primary_new, &fallback_new]),
+            );
+            assert!(
+                diff.iter()
+                    .any(|change| change.ends_with("[inline schema].shared [BREAKING]")),
+                "{diff:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oneof_duplicate_multiplicity_is_visible_and_order_is_ignored() {
+        let a = json!({"type":"string","enum":["a","b"]});
+        let duplicate = json!({"enum":["b","a"],"type":"string"});
+        let b = json!({"type":"boolean"});
+        let doc = |variants| json!({"components":{"schemas":{"Variant":{"oneOf":variants}}}});
+        assert_eq!(
+            openapi_diff(&doc(vec![&a, &b]), &doc(vec![&duplicate, &b, &a])),
+            ["+ Variant.oneOf variant string"]
+        );
+        assert_eq!(
+            openapi_diff(&doc(vec![&a, &duplicate, &b]), &doc(vec![&b, &a])),
+            ["- Variant.oneOf variant string"]
+        );
+        assert!(openapi_diff(
+            &doc(vec![&a, &duplicate, &b]),
+            &doc(vec![&b, &duplicate, &a])
+        )
+        .is_empty());
     }
 
     #[test]
