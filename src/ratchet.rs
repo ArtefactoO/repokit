@@ -83,16 +83,21 @@ pub fn run(
     }
     let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
-    let current: Config =
-        toml::from_str(&raw).map_err(|e| format!("cannot read current file-size budget: {e}"))?;
+    let current: Config = crate::config::parse_config(&raw)
+        .map_err(|e| format!("cannot read current file-size budget: {e}"))?;
     if current.arch_lint.file_size.as_ref().is_none_or(|current| {
         current.max_lines != size.max_lines || current.allow_max != size.allow_max
     }) {
         return Err("file-size budget changed while ratcheting; run repokit ratchet again".into());
     }
     let rewritten = rewrite(&raw, &edits)?;
-    crate::atomicfile::write(config_path, rewritten.as_bytes(), Some(raw.as_bytes()))
-        .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
+    crate::atomicfile::write_project(
+        root,
+        config_path,
+        rewritten.as_bytes(),
+        Some(raw.as_bytes()),
+    )
+    .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
 }
 
 #[derive(Deserialize)]
@@ -121,13 +126,14 @@ fn rewrite(raw: &str, edits: &BTreeMap<String, Option<usize>>) -> Result<String,
         .unwrap();
     let mut replacements = Vec::new();
     for (file, edit) in edits {
-        let span = source
+        let (file, value) = source
             .arch_lint
             .file_size
             .allow_max
-            .get(file)
-            .ok_or_else(|| format!("allow_max entry disappeared: {file}"))?
-            .span();
+            .iter()
+            .find(|(original, _)| crate::gitdiff::normalized_path(original) == *file)
+            .ok_or_else(|| format!("allow_max entry disappeared: {file}"))?;
+        let span = value.span();
         if let Some(lines) = edit {
             let lines = i64::try_from(*lines).map_err(|e| e.to_string())?;
             allow_max.insert(file.clone(), toml::Value::Integer(lines));

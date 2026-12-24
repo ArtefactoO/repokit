@@ -1,5 +1,5 @@
 use crate::archlint::{build_globset, ArchViolation};
-use crate::gobindings::{binding_type, go_type};
+use crate::gobindings::{binding_type, binding_value, go_type};
 use crate::sources::{self, children, closing, descendants, Source};
 use regex::Regex;
 use serde::Deserialize;
@@ -10,6 +10,7 @@ use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteGuardRule {
     pub name: String,
     pub files: Vec<String>,
@@ -23,16 +24,46 @@ pub struct RouteGuardRule {
     pub reason: String,
 }
 
+impl RouteGuardRule {
+    pub fn required_patterns(&self) -> Result<Vec<Regex>, String> {
+        let context = format!("route_guards `{}`", self.name);
+        if self.require_any.is_empty() || self.window_lines == 0 {
+            return Err(format!(
+                "{context}: require_any must contain patterns and window_lines must be positive"
+            ));
+        }
+        self.require_any
+            .iter()
+            .map(|pattern| {
+                let re =
+                    Regex::new(pattern).map_err(|err| format!("{context} require_any: {err}"))?;
+                if re.is_match("") {
+                    return Err(format!(
+                        "{context} require_any: pattern matches the empty string"
+                    ));
+                }
+                Ok(re)
+            })
+            .collect()
+    }
+}
+
 fn default_window() -> usize {
     50
 }
 
-pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>, String> {
+pub fn check(
+    root: &Path,
+    include_dirs: &[String],
+    rules: &[RouteGuardRule],
+) -> Result<Vec<ArchViolation>, String> {
     let mut violations = Vec::new();
     if rules.is_empty() {
         return Ok(violations);
     }
-    let files = sources::files(root, &[".".into()]);
+    let mut dirs = include_dirs.to_vec();
+    dirs.push(".".into());
+    let files = sources::files(root, &dirs);
     for rule in rules {
         let context = format!("route_guards `{}`", rule.name);
         let globs = build_globset(&rule.files)?;
@@ -41,19 +72,7 @@ pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>
             &rule.route_pattern,
             &format!("{context} route_pattern"),
         )?;
-        if rule.require_any.is_empty()
-            || rule.window_lines == 0
-            || rule.require_any.iter().any(String::is_empty)
-        {
-            return Err(format!("{context}: require_any must contain nonempty patterns and window_lines must be positive"));
-        }
-        let required: Vec<_> = rule
-            .require_any
-            .iter()
-            .map(|pattern| {
-                Regex::new(pattern).unwrap_or_else(|_| Regex::new(&regex::escape(pattern)).unwrap())
-            })
-            .collect();
+        let required = rule.required_patterns()?;
 
         for file in files.iter().filter(|file| globs.is_match(file)) {
             let text = fs::read_to_string(root.join(file))
@@ -66,6 +85,7 @@ pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>
                 .as_ref()
                 .map_or(text.as_str(), |source| source.code.as_str());
             let lines = sources::line_starts(&text);
+            let secrets = crate::seclint::secret_ranges(&text);
             let line_at = |offset| lines.partition_point(|start| *start <= offset);
             let limit = |offset| {
                 lines
@@ -148,7 +168,10 @@ pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>
                     rule: format!("route-guard:{}", rule.name),
                     file: file.clone(),
                     line,
-                    detail: format!("route `{}` is missing a required guard", path.as_str()),
+                    detail: format!(
+                        "route `{}` is missing a required guard",
+                        crate::seclint::redact_slice(path.as_str(), path.start(), &secrets)
+                    ),
                     reason: rule.reason.clone(),
                 });
             }
@@ -233,7 +256,22 @@ fn handler_body(
             let ty = binding_type(call, &text[operand.byte_range()], text).flatten()?;
             (Some(ty), &text[field.byte_range()])
         }
-        "identifier" => (None, &text[handler.byte_range()]),
+        "identifier" => {
+            let name = &text[handler.byte_range()];
+            if call.kind() == "call_expression" {
+                if let Some(value) = binding_value(call, name, text) {
+                    let handler = sources::unparenthesized(value?);
+                    return (handler.kind() == "func_literal")
+                        .then(|| {
+                            handler
+                                .child_by_field_name("body")
+                                .map(|body| body.byte_range())
+                        })
+                        .flatten();
+                }
+            }
+            (None, name)
+        }
         _ => return None,
     };
     let [body] = bodies.get(&key)?.as_slice() else {

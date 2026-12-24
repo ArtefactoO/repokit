@@ -5,9 +5,57 @@ use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 use walkdir::WalkDir;
 
-const HARD_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "vendor"];
+const HARD_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "vendor",
+];
 
-pub fn included(path: &Path) -> bool {
+pub fn walk<'a>(
+    root: &'a Path,
+    base: impl AsRef<Path>,
+    ignore: &'a crate::gitignore::GitIgnore,
+) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + 'a {
+    let base = base.as_ref();
+    let safe_base = !root.is_symlink()
+        && base.strip_prefix(root).ok().is_some_and(|relative| {
+            let mut path = root.to_path_buf();
+            relative.components().all(|component| {
+                path.push(component);
+                !matches!(component, std::path::Component::ParentDir) && !path.is_symlink()
+            })
+        });
+    WalkDir::new(base)
+        .follow_root_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(move |entry| {
+            safe_base
+                && !(entry.depth() > 0
+                    && entry.file_type().is_dir()
+                    && entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| HARD_SKIP_DIRS.contains(&name)))
+                && !ignore.is_ignored_path(root, entry.path())
+        })
+}
+
+pub fn includes_file(roots: &[std::path::PathBuf], file: &Path) -> bool {
+    roots.iter().any(|root| {
+        file.strip_prefix(root)
+            .is_ok_and(|relative| relative.parent().is_some_and(included_dirs))
+    })
+}
+
+fn included_dirs(path: &Path) -> bool {
     path.components().all(|component| {
         !component
             .as_os_str()
@@ -20,8 +68,7 @@ pub fn include_paths(root: &Path, dirs: &[String]) -> Vec<std::path::PathBuf> {
     dirs.iter()
         .filter_map(|dir| {
             let path = crate::deps::normalize_path(&root.join(repo_path(dir)));
-            let relative = path.strip_prefix(root).ok()?;
-            included(relative).then(|| relative.to_owned())
+            path.strip_prefix(root).ok().map(Path::to_owned)
         })
         .collect()
 }
@@ -31,13 +78,7 @@ pub fn files(root: &Path, dirs: &[String]) -> BTreeSet<String> {
     include_paths(root, dirs)
         .into_iter()
         .flat_map(|dir| {
-            let ignore = std::sync::Arc::clone(&ignore);
-            WalkDir::new(root.join(dir))
-                .into_iter()
-                .filter_entry(move |entry| {
-                    !HARD_SKIP_DIRS.contains(&entry.file_name().to_str().unwrap_or(""))
-                        && !ignore.is_ignored_path(root, entry.path())
-                })
+            walk(root, root.join(dir), &ignore)
                 .filter_map(Result::ok)
                 .filter(|entry| entry.file_type().is_file())
                 .filter_map(|entry| {
@@ -53,6 +94,15 @@ pub fn extension(path: &str) -> &str {
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
+}
+
+pub fn language(ext: &str) -> Option<tree_sitter::Language> {
+    let grammar = match ext {
+        "js" | "mjs" | "cjs" => "ts",
+        "jsx" => "tsx",
+        _ => ext,
+    };
+    crate::indexer::language_for_ext(grammar)
 }
 
 pub fn line_starts(text: &str) -> Vec<usize> {
@@ -71,15 +121,8 @@ pub struct Source {
 
 impl Source {
     pub fn parse(file: &str, text: &str) -> Option<Self> {
-        let lang = match extension(file) {
-            "js" | "mjs" | "cjs" => "ts",
-            "jsx" => "tsx",
-            ext => ext,
-        };
         let mut parser = Parser::new();
-        parser
-            .set_language(&crate::indexer::language_for_ext(lang)?)
-            .ok()?;
+        parser.set_language(&language(extension(file))?).ok()?;
         let tree = parser.parse(text, None)?;
         let mut uncommented = text.as_bytes().to_vec();
         let mut code = uncommented.clone();

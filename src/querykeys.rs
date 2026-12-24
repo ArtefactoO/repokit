@@ -7,6 +7,7 @@ use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub scan_dirs: Vec<String>,
@@ -43,6 +44,7 @@ pub fn check(
             continue;
         };
         let text = source.uncommented.as_str();
+        let secrets = crate::seclint::secret_ranges(&raw);
         let root = source.tree.root_node();
         let bindings = bindings(root, text);
         let mut filters = BTreeSet::new();
@@ -93,6 +95,11 @@ pub fn check(
                             file.clone(),
                             source.line(expression.start_byte()),
                             key.to_owned(),
+                            crate::seclint::redact_slice(
+                                key,
+                                key.as_ptr() as usize - text.as_ptr() as usize,
+                                &secrets,
+                            ),
                         ));
                     }
                 }
@@ -109,8 +116,8 @@ pub fn check(
 
     Ok(used
         .into_iter()
-        .filter(|(_, _, key)| !defined.contains(key) && !cfg.allow_keys.contains(key))
-        .map(|(file, line, key)| ArchViolation {
+        .filter(|(_, _, key, _)| !defined.contains(key) && !cfg.allow_keys.contains(key))
+        .map(|(file, line, _, key)| ArchViolation {
             rule: "query-key-orphan".into(),
             file,
             line,

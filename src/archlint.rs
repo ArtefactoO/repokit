@@ -5,7 +5,6 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 #[derive(Debug)]
 pub struct ArchViolation {
@@ -60,15 +59,7 @@ pub fn collect_arch_violations(
                 if !base.exists() {
                     continue;
                 }
-                for entry in WalkDir::new(&base)
-                    .sort_by_file_name()
-                    .into_iter()
-                    .filter_entry(|e| {
-                        e.file_name().to_str() != Some(".git")
-                            && !ignore.is_ignored_path(root, e.path())
-                    })
-                    .flatten()
-                {
+                for entry in crate::sources::walk(root, &base, &ignore).flatten() {
                     if !entry.file_type().is_file() {
                         continue;
                     }
@@ -136,15 +127,7 @@ pub fn collect_arch_violations(
                 if !base.exists() {
                     continue;
                 }
-                for entry in WalkDir::new(&base)
-                    .sort_by_file_name()
-                    .into_iter()
-                    .filter_entry(|e| {
-                        e.file_name().to_str() != Some(".git")
-                            && !ignore.is_ignored_path(root, e.path())
-                    })
-                    .flatten()
-                {
+                for entry in crate::sources::walk(root, &base, &ignore).flatten() {
                     if !entry.file_type().is_file() {
                         continue;
                     }
@@ -185,10 +168,6 @@ pub fn collect_arch_violations(
                     ),
                     Reduction::Delete =>
                         "stale entry in arch_lint.file_size.allow_max (file removed); run `repokit sync --ratchet`".into(),
-                    Reduction::Tighten(lines) if fs_cfg.allow_max[&file] - lines >= 20 => {
-                        eprintln!("  [arch:file-size-ratchet] {file}: allowance {} can be lowered to {lines}; run repokit sync --ratchet", fs_cfg.allow_max[&file]);
-                        continue;
-                    }
                     _ => continue,
                 };
                 violations.push(ArchViolation {
@@ -262,7 +241,11 @@ pub fn collect_arch_violations(
         violations.extend(crate::querykeys::check(root, q_cfg, frontend_dirs)?);
     }
     violations.extend(crate::enumsync::check(root, codemap_cfg, &cfg.enum_sync)?);
-    violations.extend(crate::routeguards::check(root, &cfg.route_guards)?);
+    violations.extend(crate::routeguards::check(
+        root,
+        &codemap_cfg.include_dirs,
+        &cfg.route_guards,
+    )?);
 
     if cfg.forbid_cycles {
         for cyc in deps.find_cycles(cfg)? {
@@ -290,6 +273,24 @@ pub fn collect_arch_violations(
     }
 
     Ok(violations)
+}
+
+pub fn print_ratchet_hints(
+    root: &Path,
+    size: Option<&crate::config::FileSizeConfig>,
+) -> Result<(), String> {
+    if let Some(size) = size {
+        for (file, edit) in crate::ratchet::reductions(root, size)? {
+            if let crate::ratchet::Reduction::Tighten(lines) = edit {
+                let previous = size.allow_max[&file];
+                if previous - lines >= 20 {
+                    let hint = format!("  [arch:file-size-ratchet] {file}: allowance {previous} can be lowered to {lines}; run repokit sync --ratchet");
+                    eprintln!("{}", crate::seclint::redact(&hint));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn run_arch_lint(
@@ -358,18 +359,12 @@ pub fn run_arch_lint(
         return Ok(());
     }
 
-    for v in &violations {
-        let suffix = if v.reason.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", v.reason)
-        };
-        eprintln!(
-            "  [arch:{}] {}:{}: {}{}",
-            v.rule, v.file, v.line, v.detail, suffix
-        );
+    let count = violations.len();
+    for violation in violations {
+        let issue = crate::report::ReportIssue::from(violation);
+        eprintln!("{}", crate::seclint::redact(&issue.text()));
     }
-    Err(format!("arch-lint found {} violation(s)", violations.len()))
+    Err(format!("arch-lint found {count} violation(s)"))
 }
 
 pub fn file_size_budget(

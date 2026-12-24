@@ -3,13 +3,12 @@ use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, CommentLintConfig};
 use crate::docrefs::DocRefs;
 use crate::gitdiff::Changes;
-use crate::indexer::language_for_ext;
+use crate::sources::language;
 use regex::Regex;
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 use tree_sitter::Parser;
-use walkdir::WalkDir;
 
 const DIRECTIVE_PREFIXES: &[&str] = &[
     "go:",
@@ -56,20 +55,13 @@ pub fn check_comments(
         if !base.exists() {
             continue;
         }
-        for entry in WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
-            })
-            .flatten()
-        {
+        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let Some(language) = language_for_ext(ext) else {
+            let Some(language) = language(ext) else {
                 continue;
             };
             let Ok(rel_path) = path.strip_prefix(root) else {
@@ -92,6 +84,7 @@ pub fn check_comments(
             let mut parser = Parser::new();
             parser.set_language(&language).map_err(|e| e.to_string())?;
             if let Some(tree) = parser.parse(&src, None) {
+                let secrets = crate::seclint::secret_ranges(&src);
                 for block in comment_blocks(tree.root_node(), &src) {
                     let ctx = CommentContext {
                         cfg,
@@ -100,6 +93,8 @@ pub fn check_comments(
                         changes,
                         file: &rel,
                         python: ext == "py",
+                        src: &src,
+                        secrets: &secrets,
                     };
                     ctx.check(&block, &mut violations);
                 }
@@ -145,6 +140,7 @@ struct Comment<'a> {
     indent: usize,
     doc: bool,
     block: bool,
+    trailing: bool,
     lines: Vec<&'a str>,
 }
 
@@ -171,29 +167,33 @@ fn comment_blocks<'a>(root: tree_sitter::Node<'_>, src: &'a str) -> Vec<Comment<
                         .map(|s| {
                             let s = s.trim();
                             s.strip_prefix("* ")
-                                .unwrap_or(if matches!(s, "*" | "!") { "" } else { s })
+                                .unwrap_or(if matches!(s, "*" | "!") { &s[..0] } else { s })
                                 .trim()
                         })
                         .collect(),
                 )
-            } else if !inline {
+            } else {
                 let (body, doc) = parse_comment_line(text);
                 if let Some(last) = result.last_mut() {
-                    if !last.block && last.doc == doc && last.line + last.lines.len() == pos.row + 1
+                    if !inline
+                        && !last.trailing
+                        && !last.block
+                        && last.doc == doc
+                        && last.indent == pos.column
+                        && last.line + last.lines.len() == pos.row + 1
                     {
                         last.lines.push(body);
                         continue;
                     }
                 }
                 (false, doc, vec![body])
-            } else {
-                continue;
             };
             result.push(Comment {
                 line: pos.row + 1,
                 indent: pos.column,
                 doc,
                 block,
+                trailing: inline,
                 lines,
             });
             continue;
@@ -227,9 +227,19 @@ struct CommentContext<'a> {
     changes: Option<&'a Changes>,
     file: &'a str,
     python: bool,
+    src: &'a str,
+    secrets: &'a [std::ops::Range<usize>],
 }
 
 impl CommentContext<'_> {
+    fn excerpt(&self, text: &str) -> String {
+        let offset = text.as_ptr() as usize - self.src.as_ptr() as usize;
+        truncate(
+            &crate::seclint::redact_slice(text, offset, self.secrets),
+            60,
+        )
+    }
+
     fn check(&self, block: &Comment<'_>, violations: &mut Vec<ArchViolation>) {
         if block
             .lines
@@ -268,7 +278,7 @@ impl CommentContext<'_> {
 
         for (offset, &body) in block.lines.iter().enumerate() {
             let line = block.line + offset;
-            if !changed(line) {
+            if body.is_empty() || !changed(line) {
                 continue;
             }
             if self.cfg.forbid_banners && BANNER.is_match(body) {
@@ -280,7 +290,12 @@ impl CommentContext<'_> {
                 );
             }
             if self.cfg.check_doc_refs {
-                for (reference, adr) in self.references.missing(body, self.check_adrs) {
+                let safe_body = crate::seclint::redact_slice(
+                    body,
+                    body.as_ptr() as usize - self.src.as_ptr() as usize,
+                    self.secrets,
+                );
+                for (reference, adr) in self.references.missing(&safe_body, self.check_adrs) {
                     let rule = if adr {
                         "comment-dead-adr-ref"
                     } else {
@@ -305,7 +320,7 @@ impl CommentContext<'_> {
                     "commented-code",
                     format!(
                         "comment appears to contain disabled code: `{}`",
-                        truncate(body, 60)
+                        self.excerpt(body)
                     ),
                     "remove disabled code or mark an intentional example with comment-ok",
                 );
@@ -320,6 +335,7 @@ impl CommentContext<'_> {
         {
             let line = block.line + offset;
             if changed(line)
+                && !block.trailing
                 && block.indent > 0
                 && !block.doc
                 && !is_directive(text)
@@ -336,7 +352,7 @@ impl CommentContext<'_> {
                     format!(
                         "inline comment missing required tag ({}): `{}`",
                         self.cfg.require_inline_tags.join("|"),
-                        truncate(text, 60)
+                        self.excerpt(text)
                     ),
                     "inline comments must state WHY/INVARIANT/SECURITY or be removed",
                 );
@@ -514,9 +530,7 @@ function run() {
         }
         let source = "# print(\"🌟\")\n# a = 3\nprint(0)\n";
         let mut parser = Parser::new();
-        parser
-            .set_language(&language_for_ext("py").unwrap())
-            .unwrap();
+        parser.set_language(&language("py").unwrap()).unwrap();
         let tree = parser.parse(source, None).unwrap();
         let config = CodemapConfig::default();
         let refs = DocRefs::new(Path::new("."), &config);
@@ -531,6 +545,8 @@ function run() {
             changes: None,
             file: "a.py",
             python: true,
+            src: source,
+            secrets: &[],
         };
         let mut found = Vec::new();
         for block in comment_blocks(tree.root_node(), source) {

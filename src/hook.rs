@@ -43,39 +43,48 @@ pub fn run_hook_stop(
     config_path: Option<&Path>,
     format: HookFormat,
     sync_codemap: bool,
-) -> Result<bool, String> {
-    let details = collect_stop_issues(config_path, format, sync_codemap);
-    if format == HookFormat::Agy {
-        match details {
-            Ok(details) if details.is_empty() => println!("{{}}"),
-            Ok(details) => {
-                let capped: Vec<&str> = details.iter().take(12).map(String::as_str).collect();
-                let mut reason = format!(
-                    "repokit found {} issue(s) — fix before finishing:\n- {}",
-                    details.len(),
-                    capped.join("\n- ")
-                );
-                if details.len() > 12 {
-                    reason.push_str(&format!(
-                        "\n... and {} more (run `./scripts/repokit check`)",
-                        details.len() - 12
-                    ));
-                }
-                println!("{}", json!({"decision": "continue", "reason": reason}));
-            }
-            Err(err) => println!("{}", json!({"decision": "continue", "reason": err})),
+) -> Result<(), String> {
+    let details = match collect_stop_issues(config_path, format, sync_codemap) {
+        Ok(details) => details,
+        Err(err) if format == HookFormat::Agy => {
+            println!(
+                "{}",
+                json!({"decision": "continue", "reason": crate::seclint::redact(&err)})
+            );
+            return Ok(());
         }
-        return Ok(true);
+        Err(err) => return Err(err),
+    };
+    if details.is_empty() {
+        if format == HookFormat::Agy {
+            println!("{{}}");
+        }
+        return Ok(());
     }
 
-    let details = details?;
-    for line in details.iter().take(15) {
-        eprintln!("  {line}");
+    let capped: Vec<_> = details.iter().take(12).map(String::as_str).collect();
+    let mut reason = format!(
+        "repokit found {} issue(s) — fix before finishing:\n- {}",
+        details.len(),
+        capped.join("\n- ")
+    );
+    if details.len() > capped.len() {
+        reason.push_str(&format!(
+            "\n... and {} more (run `./scripts/repokit check`)",
+            details.len() - capped.len()
+        ));
     }
-    if details.len() > 15 {
-        eprintln!("  ... and {} more", details.len() - 15);
-    }
-    Ok(details.is_empty())
+    // Both Claude and Codex block on a successful Stop response with decision=block.
+    let decision = if format == HookFormat::Agy {
+        "continue"
+    } else {
+        "block"
+    };
+    println!(
+        "{}",
+        json!({"decision": decision, "reason": crate::seclint::redact(&reason)})
+    );
+    Ok(())
 }
 
 fn collect_stop_issues(
@@ -83,42 +92,56 @@ fn collect_stop_issues(
     format: HookFormat,
     sync_codemap: bool,
 ) -> Result<Vec<String>, String> {
+    if should_skip_for_input(&read_stdin_payload(), format) {
+        return Ok(Vec::new());
+    }
     let (root, path) = config::find_repo_root(config_path)?;
+    if crate::gitdiff::git(&root, &["status", "--porcelain"])?.is_empty() {
+        return Ok(Vec::new());
+    }
     let cfg = config::load_config(&path)?;
     let index = indexer::build_index(&root, &cfg.codemap)?;
     let deps = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-    let input = read_stdin_payload();
-    if should_skip_for_input(&input, format) {
-        return Ok(Vec::new());
-    }
-
-    match crate::gitdiff::git(&root, &["status", "--porcelain"]) {
-        Ok(status) if !status.is_empty() => {}
-        Err(err) if format == HookFormat::Agy => return Err(err),
-        _ => return Ok(Vec::new()),
-    }
 
     let mut details = Vec::new();
 
     // Codemap sync or check (quiet: never pollute stdout for Antigravity JSON protocol)
     let rendered = render_codemap(&root, &cfg, &index, &deps)?;
     let out_rel = &cfg.codemap.output;
-    let out_path = root.join(out_rel);
-    let existing = match fs::read_to_string(&out_path) {
-        Ok(existing) => existing,
-        Err(err) if format == HookFormat::Agy && err.kind() != io::ErrorKind::NotFound => {
-            return Err(format!("failed to read {}: {err}", out_path.display()));
-        }
-        Err(_) => String::new(),
+    let out_path = if sync_codemap {
+        crate::atomicfile::project_path(&root, Path::new(out_rel)).map_err(|err| {
+            let action = if root.join(out_rel).is_dir() {
+                "read"
+            } else {
+                "write"
+            };
+            format!("failed to {action} {out_rel}: {err}")
+        })?
+    } else {
+        root.join(out_rel)
     };
-    if existing != rendered {
+    let existing = match fs::read_to_string(&out_path) {
+        Ok(existing) => Some(existing),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("failed to read {}: {err}", out_path.display())),
+    };
+    if existing.as_deref() != Some(&rendered) {
         if sync_codemap {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-            }
-            crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
+            if existing
+                .as_deref()
+                .is_some_and(|map| !crate::codemap::is_generated(map))
+            {
+                details.push(format!("[codemap] preserved existing handwritten {out_rel}; use an explicit codemap command to replace it"));
+            } else {
+                let expected = existing.as_deref().map(str::as_bytes);
+                crate::atomicfile::write_project(
+                    &root,
+                    Path::new(out_rel),
+                    rendered.as_bytes(),
+                    expected,
+                )
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            }
         } else {
             details.push(format!(
                 "[codemap] {out_rel} is out of date (run `./scripts/repokit sync`)"

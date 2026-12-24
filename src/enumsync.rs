@@ -5,11 +5,12 @@ use crate::sources;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnumSyncRule {
     pub name: String,
     #[serde(default)]
@@ -44,19 +45,31 @@ pub fn check(
                 let paths: Vec<_> = rule.source_files.iter().map(|path| repo_path(path).to_owned()).collect();
                 let files = build_globset(&paths)?;
                 let regex = capture_regex(pattern, &format!("{context} source_pattern"))?;
-                let mut keys = BTreeSet::new();
-                for file in sources::files(root, &[".".into()]).into_iter().filter(|file| files.is_match(file)) {
-                    keys.extend(matches(&regex, &read(root, &file, &context)?));
+                let mut keys = BTreeMap::new();
+                let mut dirs = codemap.include_dirs.clone();
+                dirs.push(".".into());
+                for file in sources::files(root, &dirs).into_iter().filter(|file| files.is_match(file)) {
+                    let content = read(root, &file, &context)?;
+                    let secrets = crate::seclint::secret_ranges(&content);
+                    for key in matches(&regex, &content) {
+                        let next = secrets.partition_point(|secret| secret.end <= key.start());
+                        let secret = secrets.get(next).is_some_and(|secret| secret.start < key.end());
+                        *keys.entry(key.as_str().to_owned()).or_default() |= secret;
+                    }
                 }
                 keys
             }
             _ => return Err(format!("{context}: set exactly one source: source_files with source_pattern, or source_openapi_enum")),
         };
-        let target = matches(&target_regex, &read(root, target_path, &context)?);
-        for key in source
-            .difference(&target)
-            .filter(|key| !rule.ignore.contains(key))
-        {
+        let target_content = read(root, target_path, &context)?;
+        let target: BTreeSet<_> = matches(&target_regex, &target_content)
+            .map(|key| key.as_str())
+            .collect();
+        for (key, secret) in source {
+            if target.contains(key.as_str()) || rule.ignore.contains(&key) {
+                continue;
+            }
+            let key = if secret { "[REDACTED_SECRET]" } else { &key };
             violations.push(ArchViolation {
                 rule: format!("enum-sync:{}", rule.name),
                 file: target_path.into(),
@@ -82,18 +95,17 @@ fn read(root: &Path, file: &str, context: &str) -> Result<String, String> {
         .map_err(|err| format!("{context}: cannot read {file}: {err}"))
 }
 
-fn matches(regex: &Regex, content: &str) -> BTreeSet<String> {
+fn matches<'a>(regex: &'a Regex, content: &'a str) -> impl Iterator<Item = regex::Match<'a>> {
     regex
         .captures_iter(content)
-        .filter_map(|captures| captures.get(1).map(|key| key.as_str().to_owned()))
-        .collect()
+        .filter_map(|captures| captures.get(1))
 }
 
 fn openapi_keys(
     root: &Path,
     codemap: &CodemapConfig,
     location: &str,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<BTreeMap<String, bool>, String> {
     let (schema, property) = location
         .rsplit_once('.')
         .filter(|(schema, property)| !schema.is_empty() && !property.is_empty())
@@ -113,9 +125,12 @@ fn openapi_keys(
     Ok(variants
         .iter()
         .map(|value| {
-            value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned)
+            (
+                value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_owned),
+                false,
+            )
         })
         .collect())
 }

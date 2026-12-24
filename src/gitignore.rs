@@ -1,6 +1,9 @@
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type Cache = Mutex<BTreeMap<PathBuf, Arc<GitIgnore>>>;
+static CACHE: OnceLock<Cache> = OnceLock::new();
 
 #[derive(Debug, Default)]
 pub struct GitIgnore {
@@ -49,30 +52,28 @@ impl GitIgnore {
     }
 
     pub fn for_root(root: &Path) -> Arc<Self> {
-        #[cfg(test)]
-        {
-            Arc::new(Self::load(root))
+        let key = Self::cache_key(root);
+        let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        match cache.lock() {
+            Ok(mut guard) => Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(Self::load(root))),
+            ),
+            Err(_) => Arc::new(Self::load(root)),
         }
-        #[cfg(not(test))]
-        {
-            use std::collections::BTreeMap;
-            use std::path::PathBuf;
-            use std::sync::{Mutex, OnceLock};
+    }
 
-            static CACHE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<GitIgnore>>>> = OnceLock::new();
-            let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-            if let Ok(guard) = cache.lock() {
-                if let Some(existing) = guard.get(&key) {
-                    return Arc::clone(existing);
-                }
-            }
-            let loaded = Arc::new(Self::load(root));
+    pub fn invalidate(root: &Path) {
+        if let Some(cache) = CACHE.get() {
             if let Ok(mut guard) = cache.lock() {
-                return Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&loaded)));
+                guard.remove(&Self::cache_key(root));
             }
-            loaded
         }
+    }
+
+    fn cache_key(root: &Path) -> PathBuf {
+        root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -163,6 +164,23 @@ mod tests {
         assert!(ignore.is_empty());
         assert!(!ignore.is_ignored("ignored/file.ts"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_write_invalidates_the_cached_ignore_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "repokit-gitignore-invalidate-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        run_git(&dir, &["init"]);
+        fs::write(dir.join("sample.ts"), "export const demo = 1;").unwrap();
+        assert!(!GitIgnore::for_root(&dir).is_ignored("sample.ts"));
+        crate::atomicfile::write_project(&dir, Path::new(".gitignore"), b"sample.ts\n", None)
+            .unwrap();
+        assert!(GitIgnore::for_root(&dir).is_ignored("sample.ts"));
+        GitIgnore::invalidate(&dir);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

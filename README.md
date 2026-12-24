@@ -2,7 +2,7 @@
 
 repokit maps code and checks documentation and architecture in polyglot repositories. It indexes Go, TypeScript, TSX, Python and Rust with tree-sitter and reads SQL migrations, OpenAPI JSON and ADRs.
 
-The `scripts/repokit` wrapper downloads the pinned binary for your OS and architecture into `~/.cache/repokit/<version>/` and verifies it against `SHA256SUMS.txt`. The wrapper runs without Rust, Python or Node.
+The `scripts/repokit` wrapper downloads the pinned binary for your OS and architecture into a cache keyed by the release repository, version, OS and architecture under `~/.cache/repokit/` and verifies it against `SHA256SUMS.txt`. The wrapper runs without Rust, Python or Node.
 
 ## Set up a repository
 
@@ -42,7 +42,11 @@ The report formats and affected test targets require repokit v0.5.0 or later. Ch
 
 Use `--report-out <path>` to atomically replace a report file and print a short summary to standard output. Without that option, machine-readable reports go to standard output.
 
+Reports written with `--report-out` can use an explicit absolute path and create missing parent directories. The report file and its parent directories must be free of symlinks. Automatic writes use targets inside the project.
+
 ## Check configuration
+
+Unrecognized keys in `.repokit.toml`, including nested settings, are configuration errors.
 
 **CODEMAP.md.** The map includes modules and symbols, imports, configured frontend routes and API consumers, OpenAPI or Go routes, SQL tables, environment variable names, package scripts and ADRs. `codemap.strip_dead_doc_refs` defaults to `true` and removes missing docs, contract and ADR references from extracted module summaries. Explicit `codemap.module_notes` appear as written.
 
@@ -61,6 +65,8 @@ Use `--report-out <path>` to atomically replace a report file and print a short 
 **Test speed.** Enable `[arch_lint.test_hygiene]` to flag fixed waits in Go, JavaScript/TypeScript, Python and Rust test files under `codemap.include_dirs`. Test files are scanned even when excluded from the codemap. Zero-duration yields are allowed. Set `forbid_fixed_sleep = false` to disable the rule, or use `allow_files` globs and `test-ok` or `arch-ok` comments to exempt intentional waits. Audit counts unit and integration/E2E files using their paths and markers such as `playwright` or `TEST_DATABASE_URL`.
 
 **Security.** Enable `[arch_lint.security]` to check non-test source files. Its six rules default to enabled and can be toggled with `forbid_secrets`, `forbid_insecure_tls`, `forbid_default_http_client`, `forbid_unsafe_dom`, `forbid_unsafe_python` and `forbid_sql_concat`. Diagnostics omit matched secret values. Use `allow_files` globs or `sec-ok` and `arch-ok` comments for reviewed exceptions.
+
+For infrastructure literals, `forbid_hardcoded_dsn` flags connection strings and `forbid_hardcoded_hosts` flags loopback and private IPv4 addresses. `forbid_hardcoded_urls` adds HTTP and HTTPS origins and skips standard namespace hosts. `allow_hosts` applies to the host and URL checks. `init` enables the DSN and host checks and adds `forbid_sql_without_ctx` for Go projects. These rules default to disabled in existing configurations.
 
 **React Query.** `[arch_lint.query_keys]` matches literal root keys used by cache operations against literal `queryKey` definitions in TypeScript. `scan_dirs` defaults to `frontend.api_scan_dirs` when omitted or empty. Use `allow_keys` for keys defined outside the scanned sources, `allow_files` for path globs, or a `query-ok` or `arch-ok` comment for a local exception.
 
@@ -147,7 +153,7 @@ The examples include committed changes for rules using `only_changed = true`. Fo
 
 ## Agent integration
 
-`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh CODEMAP.md and run doc-lint and arch-lint when the worktree has changed. Audit lists missing Stop hooks and checks that any referenced repository wrapper is present and executable on Unix.
+`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh generated CODEMAP.md and run doc-lint and arch-lint when the worktree has changed. A handwritten map is preserved and reported as a conflict. For policy violations, Claude and Codex receive `{"decision":"block","reason":"…"}` on stdout with exit code 0. Antigravity receives `{"decision":"continue","reason":"…"}`. Preflight errors use a nonzero exit code for Claude and Codex and a continuation response for Antigravity. Audit lists missing Stop hooks and checks that any referenced repository wrapper is present and executable on Unix.
 
 Add these pointers to your repository's `AGENTS.md`:
 

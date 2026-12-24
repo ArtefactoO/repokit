@@ -6,7 +6,6 @@ use regex::Regex;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 const BUILTIN_IGNORE_ENVS: &[&str] = &[
     "PATH",
@@ -91,14 +90,7 @@ pub fn check_env_sync(
         if !base.exists() {
             continue;
         }
-        for entry in WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
-            })
-            .flatten()
-        {
+        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }

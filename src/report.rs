@@ -54,7 +54,7 @@ impl ReportIssue {
         }
     }
 
-    fn text(&self) -> String {
+    pub fn text(&self) -> String {
         match self.source {
             "doc" => format!("  [{}] {}: {}", self.rule, self.file, self.detail),
             "codemap" => format!("repokit: {}", self.detail),
@@ -70,8 +70,12 @@ impl ReportIssue {
 }
 
 impl Options {
+    pub fn is_text(&self) -> bool {
+        matches!(self.format, Format::Text)
+    }
+
     pub fn legacy(&self) -> bool {
-        matches!(self.format, Format::Text) && self.report_out.is_none()
+        self.is_text() && self.report_out.is_none()
     }
 
     pub fn emit(
@@ -104,6 +108,14 @@ impl Options {
                 } else {
                     format!("{prefix}{path}")
                 };
+                for field in [
+                    &mut issue.rule,
+                    &mut issue.file,
+                    &mut issue.detail,
+                    &mut issue.reason,
+                ] {
+                    *field = crate::seclint::redact(field).into_owned();
+                }
                 issue
             })
             .collect();
@@ -111,11 +123,12 @@ impl Options {
         if let Some(path) = &self.report_out {
             crate::atomicfile::write_report(path, report.as_bytes())
                 .map_err(|e| format!("cannot write report {}: {e}", path.display()))?;
-            println!(
+            let status = format!(
                 "{command}: {} issue(s); report written to {}",
                 issues.len(),
                 path.display()
             );
+            println!("{}", crate::seclint::redact(&status));
         } else {
             print!("{report}");
         }
@@ -136,7 +149,7 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
                 .cloned()
                 .chain(issues.iter().map(ReportIssue::text))
             {
-                writeln!(output, "{line}").unwrap();
+                writeln!(output, "{}", crate::seclint::redact(&line)).unwrap();
             }
         }
         Format::Json => {
