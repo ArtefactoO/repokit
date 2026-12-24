@@ -3,8 +3,24 @@
 set -eu
 
 REPOKIT_REPO="${REPOKIT_REPO:-ArtefactoO/repokit}"
-REPOKIT_VERSION="${REPOKIT_VERSION:-v0.5.1}"
-CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/repokit/${REPOKIT_VERSION}"
+REPOKIT_VERSION="${REPOKIT_VERSION:-v0.5.2}"
+case "$REPOKIT_VERSION" in
+  *[!A-Za-z0-9.-]*) echo "repokit wrapper: invalid REPOKIT_VERSION" >&2; exit 1 ;;
+esac
+case "$REPOKIT_REPO" in
+  *[!A-Za-z0-9._/-]*|./*|../*|*/.|*/..) echo "repokit wrapper: invalid REPOKIT_REPO" >&2; exit 1 ;;
+esac
+if ! printf '%s\n' "$REPOKIT_VERSION" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$'; then
+  echo "repokit wrapper: invalid REPOKIT_VERSION" >&2
+  exit 1
+fi
+if ! printf '%s\n' "$REPOKIT_REPO" | LC_ALL=C grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
+  echo "repokit wrapper: invalid REPOKIT_REPO" >&2
+  exit 1
+fi
+# Escape underscores in components so the separator is unambiguous.
+cache_repo="$(printf '%s' "$REPOKIT_REPO" | sed 's/_/%5F/g; s|/|__|')"
+
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -19,8 +35,13 @@ case "${os}:${arch}" in
     ;;
 esac
 
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/repokit/${cache_repo}/${REPOKIT_VERSION}/${target}"
 bin="${CACHE_BASE}/repokit"
-if [ ! -x "$bin" ]; then
+if ! { [ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ]; }; then
+  if [ -d "$bin" ]; then
+    echo "repokit wrapper: invalid cache destination" >&2
+    exit 1
+  fi
   mkdir -p "$CACHE_BASE"
   archive="repokit-${target}.tar.gz"
   base_url="https://github.com/${REPOKIT_REPO}/releases/download/${REPOKIT_VERSION}"
@@ -30,7 +51,7 @@ if [ ! -x "$bin" ]; then
   curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
   curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmp_dir}/SHA256SUMS.txt"
 
-  expected="$(awk -v f="$archive" '$2 == f { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
+  expected="$(awk -v f="$archive" '{ sub(/^\*/, "", $2) } $2 == f { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
   if [ -z "$expected" ]; then
     echo "repokit wrapper: checksum for ${archive} not found in SHA256SUMS.txt" >&2
     exit 1
@@ -45,9 +66,13 @@ if [ ! -x "$bin" ]; then
     exit 1
   fi
 
-  tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
+  tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" repokit
+  if ! { [ -f "${tmp_dir}/repokit" ] && [ ! -L "${tmp_dir}/repokit" ]; }; then
+    echo "repokit wrapper: archive does not contain a regular repokit file" >&2
+    exit 1
+  fi
+  chmod 0755 "${tmp_dir}/repokit"
   mv -f "${tmp_dir}/repokit" "$bin"
-  chmod +x "$bin"
   rm -rf "$tmp_dir"
   trap - EXIT HUP INT TERM
 fi
