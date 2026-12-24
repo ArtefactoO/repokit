@@ -1,3 +1,4 @@
+# Requires repokit v0.5.0 or later.
 [project]
 name = "example-rust-ts"
 summary = "Rust core workspace + TypeScript workers/clients + PostgreSQL."
@@ -63,10 +64,10 @@ paths = ["migrations/**"]
 docs = ["docs/CODEMAP.md"]
 
 [arch_lint.test_hygiene]
-only_changed = true
+only_changed = false
 
 [arch_lint.security]
-only_changed = true
+only_changed = false
 
 [arch_lint.query_keys]
 scan_dirs = ["web/src"]
@@ -77,5 +78,5 @@ scan_dirs = ["web/src"]
 # source_files = ["crates/kernel/src/events.rs"]
 # source_pattern = '''event_name\("([^"]+)"\)'''
 # target_file = "web/src/event-labels.ts"
-# target_pattern = '''^\s*['"]([^'"]+)['"]\s*:'''
+# target_pattern = '''(?m)^\s*['"]([^'"]+)['"]\s*:'''
 # reason = "Provide a label for every emitted event."

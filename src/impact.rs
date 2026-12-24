@@ -19,35 +19,61 @@ pub enum AffectedFormat {
 pub fn run_affected(
     root: &Path,
     cfg: &Config,
-    index: &crate::indexer::RepoIndex,
-    deps: &DepGraph,
     base: Option<&str>,
     format: AffectedFormat,
 ) -> Result<(), String> {
     let changes = Changes::collect(root, base)?;
-    let mut modules: BTreeMap<_, _> = index
-        .modules
-        .iter()
-        .map(|(dir, info)| (dir.clone(), info.langs.clone()))
+    if changes.files.is_empty() {
+        return Ok(());
+    }
+    let files: BTreeSet<_> = crate::sources::files(root, &cfg.codemap.include_dirs)
+        .into_iter()
+        .filter(|file| affected_language(file).is_some())
         .collect();
-    // A package can consist entirely of tests or JavaScript files, which the
-    // codemap does not necessarily index.
-    for file in crate::sources::files(root, &cfg.codemap.include_dirs) {
-        let lang = match crate::sources::extension(&file) {
-            "go" => "go",
-            "ts" | "tsx" | "mts" | "js" | "jsx" => "ts",
-            "py" => "py",
-            "rs" => "rs",
-            _ => continue,
-        };
-        let parent = Path::new(&file)
-            .parent()
-            .and_then(Path::to_str)
-            .unwrap_or("");
+    let mut modules = BTreeMap::<String, BTreeSet<&str>>::new();
+    for file in &files {
         modules
-            .entry(crate::gitdiff::repo_path(parent).into())
+            .entry(crate::deps::module_dir(file).into())
             .or_default()
-            .insert(lang.into());
+            .insert(affected_language(file).unwrap());
+    }
+    let mut deps = crate::deps::affected_graph(root, &files, &cfg.codemap, None)?;
+    let mut original_files = BTreeSet::new();
+    if let Some(baseline) = changes.baseline.as_deref().filter(|_| {
+        changes
+            .files
+            .iter()
+            .any(|file| affected_language(file).is_some() && !root.join(file).is_file())
+    }) {
+        let dirs: Vec<_> = cfg
+            .codemap
+            .include_dirs
+            .iter()
+            .filter_map(|dir| {
+                let path = crate::deps::normalize_path(&root.join(dir));
+                let rel = path.strip_prefix(root).ok()?;
+                crate::sources::included(rel).then_some(rel.to_path_buf())
+            })
+            .collect();
+        let tree = crate::gitdiff::git(root, &["ls-tree", "-r", "-z", "--name-only", baseline])?;
+        original_files.extend(
+            String::from_utf8_lossy(&tree)
+                .split_terminator('\0')
+                .filter(|file| {
+                    affected_language(file).is_some()
+                        && crate::sources::included(Path::new(file))
+                        && dirs.iter().any(|dir| Path::new(file).starts_with(dir))
+                })
+                .map(str::to_owned),
+        );
+        let original =
+            crate::deps::affected_graph(root, &original_files, &cfg.codemap, Some(baseline))?;
+        for (target, dependents) in original.reverse_deps {
+            deps.reverse_deps
+                .entry(target)
+                .or_default()
+                .extend(dependents);
+        }
     }
     let manifests = cfg
         .codemap
@@ -64,14 +90,14 @@ pub fn run_affected(
             .and_then(Path::to_str)
             .unwrap_or("");
         let dir = crate::gitdiff::repo_path(parent);
-        if (is_source(file) || matches!(crate::sources::extension(file), "js" | "jsx"))
-            && modules.contains_key(dir)
-        {
+        if files.contains(file) || original_files.contains(file) {
             seeds.insert(dir.to_owned());
         }
         if packages.contains(file.as_str()) {
             seeds.insert(dir.into());
-            modules.entry(dir.into()).or_default().insert("ts".into());
+            if root.join(file).is_file() {
+                modules.entry(dir.into()).or_default().insert("ts");
+            }
         }
     }
 
@@ -95,6 +121,16 @@ pub fn run_affected(
         }
     }
     Ok(())
+}
+
+fn affected_language(file: &str) -> Option<&'static str> {
+    match crate::sources::extension(file) {
+        "go" => Some("go"),
+        "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => Some("ts"),
+        "py" => Some("py"),
+        "rs" => Some("rs"),
+        _ => None,
+    }
 }
 
 pub fn is_test_path(file: &str) -> bool {

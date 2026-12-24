@@ -36,6 +36,8 @@ chmod +x scripts/repokit
 
 ## Reports
 
+The report formats and affected test targets require repokit v0.5.0 or later. Check the version used by your pinned wrapper.
+
 `check`, `doc-lint`, `arch-lint` and `sync` accept `--format text|json|github|gitlab`. The default is the human-readable `text` output. JSON returns `ok`, `count` and `issues`. GitHub mode emits Actions error annotations, and GitLab mode emits a Code Quality JSON array with stable fingerprints. Violations cause a nonzero exit in every format.
 
 Use `--report-out <path>` to atomically replace a report file and print a short summary to standard output. Without that option, machine-readable reports go to standard output.
@@ -62,9 +64,9 @@ Use `--report-out <path>` to atomically replace a report file and print a short 
 
 **React Query.** `[arch_lint.query_keys]` matches literal root keys used by cache operations against literal `queryKey` definitions in TypeScript. `scan_dirs` defaults to `frontend.api_scan_dirs` when omitted or empty. Use `allow_keys` for keys defined outside the scanned sources, `allow_files` for path globs, or a `query-ok` or `arch-ok` comment for a local exception.
 
-**Enum and dictionary sync.** For each `[[arch_lint.enum_sync]]` rule, give it a `name` and choose either `source_files` globs with a `source_pattern` regex, or `source_openapi_enum = "SchemaName.propertyName"` from `codemap.openapi`. Set `target_file` and `target_pattern`. Both regexes use group 1 for the key. Optional `ignore` lists exempt source keys, and `reason` appears in diagnostics.
+**Enum and dictionary sync.** For each `[[arch_lint.enum_sync]]` rule, give it a `name` and choose either `source_files` globs with a `source_pattern` regex, or `source_openapi_enum = "SchemaName.propertyName"` from `codemap.openapi`. Set `target_file` and `target_pattern`. Both regexes use group 1 for the key. `source_openapi_enum` uses the final dot to separate the schema name from one direct property. Both schema and property can resolve local JSON Pointer references such as `#/components/schemas/ActionKind`. Resolution is limited to 64 references and detects cycles. Optional `ignore` lists exempt source keys, and `reason` appears in diagnostics.
 
-**Route guards.** Each `[[arch_lint.route_guards]]` rule provides a `name`, `files` globs, a `route_pattern` regex with the route in group 1, and `require_any` patterns. The check looks for at least one guard within the registration or handler, including a named handler in the same file when it can resolve it. Set `window_lines` to change the default 50-line limit. Use `allow_routes` globs or a `guard-ok` or `arch-ok` comment on the registration to exempt a route. See the [Go](examples/go-ts.toml) and [FastAPI](examples/python-tsx.toml) examples.
+**Route guards.** Each `[[arch_lint.route_guards]]` rule provides a `name`, `files` globs, a `route_pattern` regex with the route in group 1, and `require_any` patterns. The check looks for at least one guard within the registration or handler, including a named handler in the same file when it can resolve it. Use optional capture group 2 in `route_pattern` to identify a handler argument explicitly when registration takes trailing options. Set `window_lines` to change the default 50-line limit. Use `allow_routes` globs or a `guard-ok` or `arch-ok` comment on the registration to exempt a route. See the [Go](examples/go-ts.toml) and [FastAPI](examples/python-tsx.toml) examples.
 
 For comments, SQL, test hygiene and security, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. SQL, test hygiene and security scan the relevant contents of each changed file. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
 
@@ -108,13 +110,19 @@ fi
 ### GitHub Actions
 
 ```yaml
+on: pull_request
+
 jobs:
   repokit:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - run: ./scripts/repokit check --format github
+        with:
+          fetch-depth: 0
+      - run: ./scripts/repokit check --base "$BASE_SHA" --format github
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
 ```
 
 ### GitLab CI
@@ -122,16 +130,20 @@ jobs:
 ```yaml
 repokit:
   image: alpine:3.21
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  variables:
+    GIT_DEPTH: "0"
   script:
-    - apk add --no-cache curl tar
-    - ./scripts/repokit check --format gitlab --report-out gl-code-quality-report.json
+    - apk add --no-cache curl git tar
+    - ./scripts/repokit check --base "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --format gitlab --report-out gl-code-quality-report.json
   artifacts:
     when: always
     reports:
       codequality: gl-code-quality-report.json
 ```
 
-For a base-scoped check in CI, fetch the base ref and enough history to compute its merge base with HEAD.
+The examples include committed changes for rules using `only_changed = true`. For a full scan, set `only_changed = false` on those rules.
 
 ## Agent integration
 

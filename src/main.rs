@@ -213,7 +213,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "doc-lint: {count} doc(s) checked (symbols indexed: {})",
                     index.symbol_names.len()
                 );
-                options.emit("doc-lint", &issues, &[status])
+                options.emit(&root, "doc-lint", &issues, &[status])
             }
         }
         Commands::ArchLint(options) => {
@@ -232,7 +232,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let issues = arch_issues(&root, &cfg, &dep_graph, base)?;
                 let status = format!("arch-lint: {} violation(s)", issues.len());
-                options.report.emit("arch-lint", &issues, &[status])
+                options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
         Commands::Check(options) => run_checks(&root, &cfg, &options, true),
@@ -265,18 +265,16 @@ fn run(cli: Cli) -> Result<(), String> {
             affected,
             affected_format,
         } => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             if affected {
                 return impact::run_affected(
                     &root,
                     &cfg,
-                    &index,
-                    &dep_graph,
                     base.as_deref(),
                     affected_format.unwrap_or_default(),
                 );
             }
+            let index = indexer::build_index(&root, &cfg.codemap)?;
+            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             let known: std::collections::BTreeSet<String> = index.modules.keys().cloned().collect();
             impact::run_impact(&root, &cfg, &known, &dep_graph, base.as_deref(), brief)
         }
@@ -350,7 +348,7 @@ fn run_checks(
         let arch = arch_issues(root, cfg, &deps, base)?;
         statuses.push(format!("arch-lint: {} violation(s)", arch.len()));
         issues.extend(arch);
-        return options.report.emit(command, &issues, &statuses);
+        return options.report.emit(root, command, &issues, &statuses);
     }
     let codemap = codemap::run_codemap(root, cfg, &index, &deps, None, check);
     if !check && codemap.is_err() {

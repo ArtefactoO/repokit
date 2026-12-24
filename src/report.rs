@@ -1,7 +1,7 @@
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Default, ValueEnum)]
 pub enum Format {
@@ -22,7 +22,7 @@ pub struct Options {
     report_out: Option<PathBuf>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ReportIssue {
     pub source: &'static str,
     pub rule: String,
@@ -76,13 +76,40 @@ impl Options {
 
     pub fn emit(
         &self,
+        root: &Path,
         command: &str,
         issues: &[ReportIssue],
         statuses: &[String],
     ) -> Result<(), String> {
-        let report = render(self.format, issues, statuses)?;
+        let prefix = if matches!(self.format, Format::Github | Format::Gitlab) {
+            crate::gitdiff::git(root, &["rev-parse", "--show-prefix"])
+                .ok()
+                .map_or_else(String::new, |raw| {
+                    String::from_utf8_lossy(&raw)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned()
+                })
+        } else {
+            String::new()
+        };
+        let issues: Vec<_> = issues
+            .iter()
+            .cloned()
+            .map(|mut issue| {
+                let path = Path::new(&issue.file);
+                let path = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+                let path = crate::gitdiff::repo_path(&path);
+                issue.file = if Path::new(path).is_absolute() {
+                    path.to_owned()
+                } else {
+                    format!("{prefix}{path}")
+                };
+                issue
+            })
+            .collect();
+        let report = render(self.format, &issues, statuses)?;
         if let Some(path) = &self.report_out {
-            crate::atomicfile::write(path, report.as_bytes(), None)
+            crate::atomicfile::write_report(path, report.as_bytes())
                 .map_err(|e| format!("cannot write report {}: {e}", path.display()))?;
             println!(
                 "{command}: {} issue(s); report written to {}",
@@ -132,9 +159,15 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
             }
         }
         Format::Gitlab => {
+            let mut fingerprints = std::collections::BTreeMap::new();
             let entries: Vec<_> = issues.iter().map(|issue| {
                 let name = format!("repokit/{}/{}", issue.source, issue.rule);
-                let key = format!("{name}|{}|{}|{}", issue.file, issue.line, issue.detail);
+                let mut key = format!("{name}|{}|{}|{}", issue.file, issue.line, issue.detail);
+                let count = fingerprints.entry(key.clone()).or_insert(0);
+                if *count > 0 {
+                    key.push_str(&format!("|{count}"));
+                }
+                *count += 1;
                 serde_json::json!({
                     "description": format!("[{}:{}] {}", issue.source, issue.rule, issue.message()),
                     "check_name": name,

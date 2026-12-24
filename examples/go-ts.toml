@@ -1,3 +1,4 @@
+# Requires repokit v0.5.0 or later.
 [project]
 name = "example-go-ts"
 summary = "Go backend + React/Vite SPA + PostgreSQL."
@@ -88,11 +89,11 @@ paths = ["web/src/**"]
 docs = ["web/AGENTS.md"]
 
 [arch_lint.test_hygiene]
-only_changed = true
+only_changed = false
 # allow_files = ["internal/example/legacy_test.go"]
 
 [arch_lint.security]
-only_changed = true
+only_changed = false
 # Toggle a rule individually, for example forbid_default_http_client = false.
 
 [arch_lint.query_keys]
@@ -104,7 +105,7 @@ only_changed = true
 # name = "action-labels"
 # source_openapi_enum = "ActionInput.kind"
 # target_file = "./web/src/action-labels.ts"
-# target_pattern = '''^\s*['"]([^'"]+)['"]\s*:'''
+# target_pattern = '''(?m)^\s*['"]([^'"]+)['"]\s*:'''
 # reason = "Provide a label for every API action."
 
 # [[arch_lint.route_guards]]

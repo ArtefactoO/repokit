@@ -105,7 +105,9 @@ fn openapi_keys(
         .ok_or("source_openapi_enum requires codemap.openapi")?;
     let document: Value = serde_json::from_str(&read(root, file, "source_openapi_enum")?)
         .map_err(|err| format!("invalid OpenAPI JSON in {file}: {err}"))?;
-    let variants = document["components"]["schemas"][schema]["properties"][property]["enum"]
+    let schema = resolve_refs(&document, &document["components"]["schemas"][schema])?;
+    let property = resolve_refs(&document, &schema["properties"][property])?;
+    let variants = property["enum"]
         .as_array()
         .ok_or_else(|| format!("no enum array at {location} in {file}"))?;
     Ok(variants
@@ -116,4 +118,23 @@ fn openapi_keys(
                 .map_or_else(|| value.to_string(), str::to_owned)
         })
         .collect())
+}
+
+fn resolve_refs<'a>(document: &'a Value, mut value: &'a Value) -> Result<&'a Value, String> {
+    let mut seen = BTreeSet::new();
+    while let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+        if !seen.insert(reference) {
+            return Err(format!("cyclic local OpenAPI ref: {reference}"));
+        }
+        if seen.len() > 64 {
+            return Err("OpenAPI ref chain exceeds 64 references".into());
+        }
+        let pointer = reference
+            .strip_prefix("#/")
+            .ok_or_else(|| format!("expected a local OpenAPI JSON Pointer, got {reference}"))?;
+        value = document
+            .pointer(&format!("/{pointer}"))
+            .ok_or_else(|| format!("unresolved local OpenAPI ref: {reference}"))?;
+    }
+    Ok(value)
 }

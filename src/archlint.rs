@@ -93,7 +93,10 @@ pub fn collect_arch_violations(
                                 rule: rule.name.clone(),
                                 file: rel.clone(),
                                 line: idx + 1,
-                                detail: format!("forbidden pattern `{}`", m.as_str()),
+                                detail: format!(
+                                    "forbidden pattern `{}`",
+                                    crate::seclint::redact_secrets(m.as_str())
+                                ),
                                 reason: rule.reason.clone(),
                             });
                         }
@@ -238,10 +241,15 @@ pub fn collect_arch_violations(
 
     if cfg.forbid_cycles {
         for cyc in deps.find_cycles(cfg)? {
+            let edge = cyc.windows(2).find_map(|pair| {
+                deps.file_imports
+                    .iter()
+                    .find(|imp| imp.from_module == pair[0] && imp.target_module == pair[1])
+            });
             violations.push(ArchViolation {
                 rule: "module-cycle".to_string(),
-                file: cyc.first().cloned().unwrap_or_default(),
-                line: 1,
+                file: edge.map_or_else(String::new, |imp| imp.file.clone()),
+                line: edge.map_or(1, |imp| imp.line),
                 detail: format!("cyclic module dependency: {}", cyc.join(" -> ")),
                 reason: "break circular dependency between modules".to_string(),
             });

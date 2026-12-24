@@ -1,3 +1,4 @@
+# Requires repokit v0.5.0 or later.
 [project]
 name = "example-python-tsx"
 summary = "FastAPI backend + React/Expo frontend."
@@ -42,10 +43,10 @@ forbid_commented_code = true
 only_changed = true
 
 [arch_lint.test_hygiene]
-only_changed = true
+only_changed = false
 
 [arch_lint.security]
-only_changed = true
+only_changed = false
 
 [arch_lint.query_keys]
 # Defaults to frontend.api_scan_dirs.

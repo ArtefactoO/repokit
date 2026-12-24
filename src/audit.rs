@@ -230,28 +230,6 @@ fn ci_mentions_repokit(root: &Path) -> bool {
 fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
     use serde_json::Value;
 
-    fn stop_commands(node: &Value, in_stop: bool, commands: &mut Vec<String>) {
-        match node {
-            Value::Object(object) => {
-                for (key, value) in object {
-                    if key == "command" && in_stop {
-                        commands.extend(value.as_str().map(str::to_owned));
-                    } else {
-                        stop_commands(value, in_stop || key == "Stop", commands);
-                    }
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    stop_commands(value, in_stop, commands);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let repokit = regex::Regex::new(r#"(?m)(?:^|[/\s"'=])repokit(?:$|[\s"';&|])"#).unwrap();
-    let script = regex::Regex::new(r#"(?m)(?:^|[/\s"'=])scripts/repokit(?:$|[\s"';&|])"#).unwrap();
     let mut missing = Vec::new();
     let mut wrapper = false;
     for (agent, path) in [
@@ -259,18 +237,102 @@ fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
         (".claude", ".claude/settings.json"),
         (".codex", ".codex/hooks.json"),
     ] {
-        let mut commands = Vec::new();
-        if let Ok(raw) = fs::read_to_string(root.join(path)) {
-            if let Ok(value) = serde_json::from_str(&raw) {
-                stop_commands(&value, false, &mut commands);
+        let config: Value = fs::read_to_string(root.join(path))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let stop = if agent == ".agents" {
+            &config["repokit"]["Stop"]
+        } else {
+            &config["hooks"]["Stop"]
+        };
+        let groups = stop.as_array().into_iter().flatten();
+        let entries: Vec<_> = if agent == ".agents" {
+            groups.collect()
+        } else {
+            groups
+                .flat_map(|group| group["hooks"].as_array().into_iter().flatten())
+                .collect()
+        };
+        let mut wired = false;
+        for entry in entries {
+            if entry.get("type").is_some_and(|kind| kind != "command") {
+                continue;
+            }
+            if let Some(command) = entry["command"].as_str() {
+                for executable in shell_executables(command) {
+                    if Path::new(&executable)
+                        .file_name()
+                        .is_some_and(|name| name == "repokit")
+                    {
+                        wired = true;
+                        wrapper |=
+                            matches!(executable.as_str(), "scripts/repokit" | "./scripts/repokit")
+                                || (agent == ".agents" && executable == "../scripts/repokit");
+                    }
+                }
             }
         }
-        if !commands.iter().any(|command| repokit.is_match(command)) {
+        if !wired {
             missing.push(agent);
         }
-        wrapper |= commands.iter().any(|command| script.is_match(command));
     }
     (missing, wrapper)
+}
+
+// Read simple command positions without executing shell code or expanding variables.
+fn shell_executables(command: &str) -> Vec<String> {
+    fn record(words: &mut Vec<String>, commands: &mut Vec<String>) {
+        if let Some(executable) = words.iter().find(|word| {
+            !matches!(word.as_str(), "env" | "exec" | "command" | "--")
+                && !word.split_once('=').is_some_and(|(key, _)| {
+                    !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+        }) {
+            commands.push(executable.to_owned());
+        }
+        words.clear();
+    }
+
+    let mut commands = Vec::new();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None | Some('"'), '\\') => {
+                if let Some(next) = chars.next().filter(|next| *next != '\n') {
+                    word.push(next);
+                }
+            }
+            (Some(_), _) => word.push(c),
+            (None, '#') if word.is_empty() => {
+                while chars.next_if(|next| *next != '\n').is_some() {}
+            }
+            (None, ';' | '&' | '|' | '\n') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                record(&mut words, &mut commands);
+            }
+            (None, c) if c.is_whitespace() => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, _) => word.push(c),
+        }
+    }
+    if quote.is_none() {
+        if !word.is_empty() {
+            words.push(word);
+        }
+        record(&mut words, &mut commands);
+    }
+    commands
 }
 
 fn executable_wrapper(root: &Path) -> bool {

@@ -28,6 +28,19 @@ pub struct Config {
     pub only_changed: bool,
 }
 
+fn secret_pattern() -> &'static Regex {
+    static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----").unwrap()
+    });
+    &PATTERN
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    secret_pattern()
+        .replace_all(text, "[REDACTED_SECRET]")
+        .into_owned()
+}
+
 struct Rule {
     name: &'static str,
     reason: &'static str,
@@ -38,12 +51,29 @@ struct Rule {
 enum Scope {
     Raw,
     Code,
-    Argument { matcher: Regex, unmasked: bool },
+    Argument(Regex),
+    GoSql(Regex),
+    PythonSql(Regex),
+    JsTls,
     YamlLoader(Regex),
 }
 
 impl Rule {
     fn hits(&self, text: &str, source: &Source) -> Vec<Range<usize>> {
+        if matches!(self.scope, Scope::JsTls) {
+            return sources::descendants(source.tree.root_node())
+                .filter_map(|node| {
+                    if node.kind() != "pair" {
+                        return None;
+                    }
+                    let key = node.child_by_field_name("key")?;
+                    let value = node.child_by_field_name("value")?;
+                    let name = text[key.byte_range()].trim_matches(['\'', '"']);
+                    (name == "rejectUnauthorized" && value.kind() == "false")
+                        .then(|| key.byte_range())
+                })
+                .collect();
+        }
         let search = if matches!(self.scope, Scope::Raw) {
             text
         } else {
@@ -53,19 +83,33 @@ impl Rule {
             .find_iter(search)
             .filter_map(|hit| match &self.scope {
                 Scope::Raw | Scope::Code => Some(hit.range()),
-                Scope::Argument { matcher, unmasked } => {
+                Scope::JsTls => unreachable!(),
+                Scope::Argument(matcher) => {
+                    let opening = hit.end() - 1;
+                    let end = closing(search, opening)?;
+                    arguments(search, opening, end)
+                        .into_iter()
+                        .find(|arg| matcher.is_match(&search[arg.clone()]))
+                }
+                Scope::GoSql(formatted) => {
                     let opening = hit.end() - 1;
                     let end = closing(search, opening)?;
                     let args = arguments(search, opening, end);
-                    let input = if *unmasked {
-                        &source.uncommented
-                    } else {
-                        search
-                    };
-                    args.into_iter().find_map(|arg| {
-                        let found = matcher.find(&input[arg.clone()])?;
-                        Some(arg.start + found.start()..arg.start + found.end())
-                    })
+                    let first = search[args.first()?.clone()].trim();
+                    let context = hit.as_str().contains("Context") || go_context(first);
+                    let query = args.get(usize::from(context))?.clone();
+                    formatted.is_match(&search[query.clone()]).then_some(query)
+                }
+                Scope::PythonSql(sql) => {
+                    let call = sources::enclosing_call(source, hit.range())?;
+                    let args = call.child_by_field_name("arguments")?;
+                    let query = sources::children(args).first().copied()?;
+                    (query.kind() == "string"
+                        && sql.is_match(&text[query.byte_range()])
+                        && sources::children(query)
+                            .iter()
+                            .any(|child| child.kind() == "interpolation"))
+                    .then(|| query.byte_range())
                 }
                 Scope::YamlLoader(allowed) => {
                     let opening = hit.end() - 1;
@@ -99,8 +143,15 @@ impl Rule {
     }
 }
 
+fn go_context(argument: &str) -> bool {
+    static CONTEXT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^(?:(?:\w+\s*\.\s*)*(?:ctx|context|\w+Ctx|\w+Context)$|context\s*\.\s*\w+\s*\(|.*\.\s*Context\s*\()").unwrap()
+    });
+    CONTEXT.is_match(argument)
+}
+
 fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
-    use Scope::{Argument, Code, Raw, YamlLoader};
+    use Scope::{Argument, Code, GoSql, JsTls, PythonSql, Raw, YamlLoader};
     let mut rules = Vec::new();
     let mut add = |name, reason, pattern, scope| {
         rules.push(Rule {
@@ -110,22 +161,17 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
             scope,
         })
     };
-    let args = |pattern, unmasked| Argument {
-        matcher: Regex::new(pattern).unwrap(),
-        unmasked,
-    };
     if cfg.forbid_secrets {
         add(
             "hardcoded-secret",
             "load credentials from a secret store",
-            r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+            secret_pattern().as_str(),
             Raw,
         );
     }
     if cfg.forbid_insecure_tls {
         let pattern = match lang {
             "go" => Some(r"\bInsecureSkipVerify\s*:\s*true\b"),
-            "js" => Some(r"\brejectUnauthorized\s*:\s*false\b"),
             "rs" => Some(r"\bdanger_accept_invalid_certs\s*\(\s*true\s*\)"),
             _ => None,
         };
@@ -137,12 +183,20 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
                 Code,
             );
         }
+        if lang == "js" {
+            add(
+                "insecure-tls",
+                "keep TLS certificate verification enabled",
+                "",
+                JsTls,
+            );
+        }
         if lang == "py" {
             add(
                 "insecure-tls",
                 "keep TLS certificate verification enabled",
-                r"\b(?:requests|httpx)(?:\s*\.\s*\w+)+\s*\(",
-                args(r"^\s*verify\s*=\s*False\s*$", false),
+                r"\b(?:requests|httpx)(?:\s*\.\s*(?:Session|Client|AsyncClient)\s*\(\s*\))?(?:\s*\.\s*\w+)+\s*\(",
+                Argument(Regex::new(r"^\s*verify\s*=\s*False\s*$").unwrap()),
             );
         }
     }
@@ -182,15 +236,17 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
                 "sql-concat",
                 "use parameterized queries",
                 r"\.\s*(?:Exec|Query|QueryRow)(?:Context)?\s*\(",
-                args(r"^\s*fmt\s*\.\s*Sprintf\s*\(", false),
+                GoSql(Regex::new(r"^\s*fmt\s*\.\s*Sprintf\s*\(").unwrap()),
             ),
             "py" => add(
                 "sql-concat",
                 "use parameterized queries",
                 r"\.\s*execute\s*\(",
-                args(
-                    r#"(?i)^\s*f(?:'{1,3}|"{1,3})\s*(?:SELECT|INSERT|UPDATE|DELETE)\b"#,
-                    true,
+                PythonSql(
+                    Regex::new(
+                        r#"(?i)^(?:fr?|rf)(?:'{1,3}|"{1,3})\s*(?:SELECT|INSERT|UPDATE|DELETE)\b"#,
+                    )
+                    .unwrap(),
                 ),
             ),
             _ => {}
@@ -211,7 +267,7 @@ pub fn check(
     for file in sources::files(root, &codemap.include_dirs) {
         let rules = match extension(&file) {
             "go" => &rule_sets[0],
-            "ts" | "tsx" | "mts" | "js" | "jsx" => &rule_sets[1],
+            "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => &rule_sets[1],
             "py" => &rule_sets[2],
             "rs" => &rule_sets[3],
             _ => continue,
@@ -235,7 +291,13 @@ pub fn check(
         };
         for rule in rules {
             for hit in rule.hits(&text, &source) {
-                if source.escaped(&text, hit.clone(), &["sec-ok", "arch-ok"]) {
+                let expression = if matches!(rule.scope, Scope::Raw) {
+                    hit.clone()
+                } else {
+                    sources::enclosing_call(&source, hit.clone())
+                        .map_or_else(|| hit.clone(), |node| node.byte_range())
+                };
+                if source.escaped_at(&text, hit.start, expression, &["sec-ok", "arch-ok"]) {
                     continue;
                 }
                 violations.push(ArchViolation {

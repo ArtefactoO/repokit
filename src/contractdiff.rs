@@ -105,11 +105,17 @@ pub fn collect(
             {
                 let key_label = format!("{file}: {key}");
                 match (previous.get(key), current.get(key)) {
-                    (None, Some(value)) => dependencies.push(format!("+ {key_label} {value}")),
-                    (Some(value), None) => dependencies.push(format!("- {key_label} {value}")),
-                    (Some(a), Some(b)) if a != b => {
-                        dependencies.push(format!("~ {key_label} {a} -> {b}"))
+                    (None, Some(value)) => {
+                        dependencies.push(format!("+ {key_label} {}", redact_urls(value)))
                     }
+                    (Some(value), None) => {
+                        dependencies.push(format!("- {key_label} {}", redact_urls(value)))
+                    }
+                    (Some(a), Some(b)) if a != b => dependencies.push(format!(
+                        "~ {key_label} {} -> {}",
+                        redact_urls(a),
+                        redact_urls(b)
+                    )),
                     _ => {}
                 }
             }
@@ -119,6 +125,78 @@ pub fn collect(
         }
     }
     Ok(groups)
+}
+
+fn redact_urls(spec: &str) -> String {
+    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"<>{}\\|]+"#).unwrap()
+    });
+    URL.replace_all(spec, |hit: &regex::Captures<'_>| {
+        let (scheme, address) = hit[0].split_once("://").unwrap();
+        let authority_end = address.find(['/', '?', '#']).unwrap_or(address.len());
+        let (authority, suffix) = address.split_at(authority_end);
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        let Some((path, query)) = suffix.split_once('?') else {
+            return format!("{scheme}://{host}{suffix}");
+        };
+        if path.contains('#') {
+            return format!("{scheme}://{host}{suffix}");
+        }
+        let (query, fragment) = query.split_once('#').map_or((query, ""), |(q, f)| (q, f));
+        let query = query
+            .split('&')
+            .map(|parameter| {
+                if let Some((name, _)) = parameter.split_once('=') {
+                    if sensitive_parameter(name) {
+                        return format!("{name}=<redacted>");
+                    }
+                }
+                parameter.to_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        let suffix = if fragment.is_empty() {
+            String::new()
+        } else {
+            format!("#{fragment}")
+        };
+        format!("{scheme}://{host}{path}?{query}{suffix}")
+    })
+    .into_owned()
+}
+
+fn sensitive_parameter(name: &str) -> bool {
+    let mut decoded = Vec::new();
+    let mut chars = name.bytes();
+    while let Some(byte) = chars.next() {
+        let byte = if byte == b'%' {
+            let Some(high) = chars.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            let Some(low) = chars.next().and_then(|byte| (byte as char).to_digit(16)) else {
+                return false;
+            };
+            (high * 16 + low) as u8
+        } else {
+            byte
+        };
+        decoded.push(byte.to_ascii_lowercase());
+    }
+    matches!(
+        decoded.as_slice(),
+        b"token"
+            | b"key"
+            | b"secret"
+            | b"password"
+            | b"auth"
+            | b"access_token"
+            | b"sig"
+            | b"apikey"
+            | b"api_key"
+            | b"credential"
+    )
 }
 
 fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, String> {

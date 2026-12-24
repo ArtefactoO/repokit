@@ -48,9 +48,7 @@ pub fn check(
         Regex::new(r"\b(?:time|asyncio)\s*\.\s*sleep\s*\(").unwrap(),
         Regex::new(r"\b(?:thread|tokio\s*::\s*time)\s*::\s*sleep\s*\(").unwrap(),
     ];
-    let zero_duration =
-        Regex::new(r"\b(?:Duration\s*::\s*ZERO|from_(?:secs|millis)\s*\(\s*0\s*\))$").unwrap();
-    let positive_number = Regex::new(r"^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$").unwrap();
+
     for file in sources::files(root, &codemap.include_dirs) {
         if !is_test(&file)
             || allowed.is_match(&file)
@@ -75,21 +73,30 @@ pub fn check(
                 continue;
             };
             let args = arguments(&source.code, opening, end);
-            let first = source.code[args[0].clone()].trim();
+            let Some(first) = args.first().map(|range| source.code[range.clone()].trim()) else {
+                continue;
+            };
             let timeout = hit.as_str().starts_with("setTimeout");
             if timeout {
-                let Some(delay) = args.get(1).map(|range| source.code[range.clone()].trim()) else {
-                    continue;
-                };
-                if !positive_number.is_match(delay)
-                    || !delay.parse::<f64>().is_ok_and(|ms| ms > 0.0)
-                {
+                let positive = sources::enclosing_call(&source, hit.range())
+                    .and_then(|call| call.child_by_field_name("arguments"))
+                    .and_then(|args| sources::children(args).get(1).copied())
+                    .is_some_and(|delay| positive_js_number(delay, &text));
+                if !positive {
                     continue;
                 }
-            } else if extension(&file) != "rs" && first.parse::<f64>() == Ok(0.0)
-                || extension(&file) == "rs" && zero_duration.is_match(first)
-            {
-                continue;
+            } else {
+                let zero = if extension(&file) == "rs" {
+                    sources::enclosing_call(&source, hit.range())
+                        .and_then(|call| call.child_by_field_name("arguments"))
+                        .and_then(|args| sources::children(args).first().copied())
+                        .is_some_and(|argument| zero_rust_duration(argument, &source.code))
+                } else {
+                    first.parse::<f64>() == Ok(0.0)
+                };
+                if zero {
+                    continue;
+                }
             }
 
             let line = source.line(hit.start());
@@ -106,6 +113,52 @@ pub fn check(
         }
     }
     Ok(violations)
+}
+
+fn zero_rust_duration(node: tree_sitter::Node<'_>, code: &str) -> bool {
+    static ZERO: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^(?:\w+\s*::\s*)*Duration\s*::\s*ZERO$").unwrap());
+    static CONSTRUCTOR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"^(?:\w+\s*::\s*)*Duration\s*::\s*from_(?:secs|millis)$").unwrap()
+    });
+    static INTEGER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^0_*(?:u64)?$").unwrap());
+    match node.kind() {
+        "scoped_identifier" => ZERO.is_match(&code[node.byte_range()]),
+        "call_expression" => {
+            let Some(function) = node.child_by_field_name("function") else {
+                return false;
+            };
+            let Some(args) = node.child_by_field_name("arguments") else {
+                return false;
+            };
+            let args = sources::children(args);
+            matches!(args.as_slice(), [arg] if arg.kind() == "integer_literal" && INTEGER.is_match(&code[arg.byte_range()]))
+                && CONSTRUCTOR.is_match(&code[function.byte_range()])
+        }
+        _ => false,
+    }
+}
+
+fn positive_js_number(mut node: tree_sitter::Node<'_>, text: &str) -> bool {
+    if node.kind() == "unary_expression" && text[node.byte_range()].starts_with('+') {
+        if let Some(argument) = node.child_by_field_name("argument") {
+            node = argument;
+        }
+    }
+    if node.kind() != "number" {
+        return false;
+    }
+    let raw = text[node.byte_range()]
+        .replace('_', "")
+        .to_ascii_lowercase();
+    for (prefix, radix) in [("0x", 16), ("0b", 2), ("0o", 8)] {
+        if let Some(digits) = raw.strip_prefix(prefix) {
+            return digits.chars().all(|digit| digit.is_digit(radix))
+                && digits.chars().any(|digit| digit != '0');
+        }
+    }
+    raw.parse::<f64>().is_ok_and(|value| value > 0.0)
 }
 
 pub fn pyramid(root: &Path, codemap: &CodemapConfig) -> (usize, usize) {

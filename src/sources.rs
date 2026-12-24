@@ -7,10 +7,21 @@ use walkdir::WalkDir;
 
 const HARD_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", "vendor"];
 
+pub fn included(path: &Path) -> bool {
+    path.components().all(|component| {
+        !component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| HARD_SKIP_DIRS.contains(&name))
+    })
+}
+
 pub fn files(root: &Path, dirs: &[String]) -> BTreeSet<String> {
     dirs.iter()
+        .map(|dir| crate::deps::normalize_path(&root.join(repo_path(dir))))
+        .filter(|dir| dir.strip_prefix(root).is_ok_and(included))
         .flat_map(|dir| {
-            WalkDir::new(root.join(repo_path(dir)))
+            WalkDir::new(dir)
                 .into_iter()
                 .filter_entry(|entry| {
                     !HARD_SKIP_DIRS.contains(&entry.file_name().to_str().unwrap_or(""))
@@ -49,7 +60,7 @@ pub struct Source {
 impl Source {
     pub fn parse(file: &str, text: &str) -> Option<Self> {
         let lang = match extension(file) {
-            "js" => "ts",
+            "js" | "mjs" | "cjs" => "ts",
             "jsx" => "tsx",
             ext => ext,
         };
@@ -80,18 +91,58 @@ impl Source {
     }
 
     pub fn escaped(&self, text: &str, range: Range<usize>, markers: &[&str]) -> bool {
-        let first = self.line(range.start);
-        let last = self.line(range.end.saturating_sub(1));
-        let start = self.lines[first - 1];
-        let end = self.line_end(last);
-        self.comments.iter().any(|comment| {
-            comment.start < end
-                && comment.end > start
-                && markers
-                    .iter()
-                    .any(|marker| text[comment.clone()].contains(marker))
-        })
+        self.escaped_at(text, range.start, range, markers)
     }
+
+    pub fn escaped_at(
+        &self,
+        text: &str,
+        position: usize,
+        range: Range<usize>,
+        markers: &[&str],
+    ) -> bool {
+        [position, range.start, range.end.saturating_sub(1)]
+            .into_iter()
+            .any(|offset| {
+                let line = self.line(offset);
+                let start = self.lines[line - 1];
+                let end = self.line_end(line);
+                self.comments.iter().any(|comment| {
+                    comment.start < end
+                        && comment.end > start
+                        && text[comment.clone()]
+                            .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+                            .any(|token| markers.contains(&token))
+                })
+            })
+    }
+}
+
+pub fn descendants(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut pending = vec![node];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+        Some(node)
+    })
+}
+
+pub fn children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .collect()
+}
+
+pub fn enclosing_call(source: &Source, range: Range<usize>) -> Option<Node<'_>> {
+    let node = source
+        .tree
+        .root_node()
+        .named_descendant_for_byte_range(range.start, range.end)?;
+    std::iter::successors(Some(node), |node| node.parent())
+        .find(|node| matches!(node.kind(), "call_expression" | "call"))
 }
 
 fn mask_nodes(
@@ -186,6 +237,8 @@ pub fn arguments(code: &str, opening: usize, end: usize) -> Vec<Range<usize>> {
         }
         index += 1;
     }
-    ranges.push(start..end);
+    if !code[start..end].trim().is_empty() {
+        ranges.push(start..end);
+    }
     ranges
 }
