@@ -36,6 +36,77 @@ impl DepGraph {
         }
         visited
     }
+
+    pub fn find_cycles(&self, allow_modules: &[String]) -> Vec<Vec<String>> {
+        let allowed: BTreeSet<&str> = allow_modules.iter().map(|s| s.as_str()).collect();
+        let mut color: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
+        let mut stack: Vec<&str> = Vec::new();
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+        let mut cycles: Vec<Vec<String>> = Vec::new();
+
+        fn dfs<'a>(
+            u: &'a str,
+            adj: &'a BTreeMap<String, BTreeSet<String>>,
+            allowed: &BTreeSet<&str>,
+            color: &mut BTreeMap<&'a str, u8>,
+            stack: &mut Vec<&'a str>,
+            seen_keys: &mut BTreeSet<String>,
+            cycles: &mut Vec<Vec<String>>,
+        ) {
+            color.insert(u, 1);
+            stack.push(u);
+            if let Some(neighbors) = adj.get(u) {
+                for v in neighbors {
+                    let v_str = v.as_str();
+                    if allowed.contains(v_str) {
+                        continue;
+                    }
+                    match color.get(v_str).copied().unwrap_or(0) {
+                        0 => dfs(v_str, adj, allowed, color, stack, seen_keys, cycles),
+                        1 => {
+                            if let Some(pos) = stack.iter().position(|&x| x == v_str) {
+                                let mut cyc: Vec<String> =
+                                    stack[pos..].iter().map(|s| (*s).to_string()).collect();
+                                // Canonicalize rotation so the same cycle is reported once
+                                if let Some((min_idx, _)) =
+                                    cyc.iter().enumerate().min_by(|a, b| a.1.cmp(b.1))
+                                {
+                                    cyc.rotate_left(min_idx);
+                                }
+                                let key = cyc.join("->");
+                                if seen_keys.insert(key) {
+                                    let first = cyc[0].clone();
+                                    cyc.push(first);
+                                    cycles.push(cyc);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            stack.pop();
+            color.insert(u, 2);
+        }
+
+        for node in self.module_deps.keys() {
+            if allowed.contains(node.as_str()) {
+                continue;
+            }
+            if color.get(node.as_str()).copied().unwrap_or(0) == 0 {
+                dfs(
+                    node.as_str(),
+                    &self.module_deps,
+                    &allowed,
+                    &mut color,
+                    &mut stack,
+                    &mut seen_keys,
+                    &mut cycles,
+                );
+            }
+        }
+        cycles
+    }
 }
 
 const HARD_SKIP_DIRS: &[&str] = &[
@@ -299,4 +370,32 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_module_cycles_and_respects_allowlist() {
+        let mut g = DepGraph::default();
+        g.module_deps
+            .entry("a".into())
+            .or_default()
+            .insert("b".into());
+        g.module_deps
+            .entry("b".into())
+            .or_default()
+            .insert("a".into());
+        g.module_deps
+            .entry("c".into())
+            .or_default()
+            .insert("d".into());
+
+        let cycles = g.find_cycles(&[]);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0], vec!["a", "b", "a"]);
+
+        assert!(g.find_cycles(&["b".into()]).is_empty());
+    }
 }

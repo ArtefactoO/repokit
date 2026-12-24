@@ -21,6 +21,9 @@ check_backtick_paths = true
 max_agents_lines = 80
 max_domain_agents_lines = 45
 
+[arch_lint]
+forbid_cycles = true
+
 [[arch_lint.rules]]
 name = "kernel-is-isolated"
 from = ["crates/kernel/**"]
@@ -29,6 +32,12 @@ reason = "ядро не должно зависеть от transport-слоя и
 
 [arch_lint.file_size]
 max_lines = 500
+
+[arch_lint.env_sync]
+env_file = ".env.example"
+
+[arch_lint.duplicates]
+min_lines = 18
 
 [arch_lint.comments]
 max_block_lines = 10

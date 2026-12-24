@@ -6,6 +6,8 @@ mod config;
 mod deps;
 mod doclint;
 mod doctor;
+mod duplint;
+mod envsync;
 mod extractors;
 mod frontend;
 mod impact;
@@ -96,7 +98,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, false)?;
             println!();
-            audit::run_audit(&root, &cfg, &index)?;
+            audit::run_audit(&root, &cfg, &index, &dep_graph)?;
         }
         return Ok(());
     }
@@ -163,7 +165,8 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Audit => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
-            audit::run_audit(&root, &cfg, &index)
+            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            audit::run_audit(&root, &cfg, &index, &dep_graph)
         }
         Commands::Impact { base } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;

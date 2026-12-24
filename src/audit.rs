@@ -1,10 +1,16 @@
 use crate::config::Config;
+use crate::deps::DepGraph;
 use crate::indexer::RepoIndex;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-pub fn run_audit(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
+pub fn run_audit(
+    root: &Path,
+    cfg: &Config,
+    index: &RepoIndex,
+    deps: &DepGraph,
+) -> Result<(), String> {
     let mut ok_count = 0usize;
     let mut todo_count = 0usize;
 
@@ -138,6 +144,51 @@ pub fn run_audit(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), Str
             .is_some_and(|f| f.max_lines > 0),
         "God-file size budget configured ([arch_lint.file_size])",
         "set `max_lines = 600` (with optional `allow_max` ratchet) in .repokit.toml",
+    );
+
+    // 5. Non-blocking orphan module check (modules with 0 incoming imports, excluding entrypoints)
+    let mut orphan_modules = Vec::new();
+    for dir in index.modules.keys() {
+        let is_entrypoint = dir == "."
+            || dir.starts_with("cmd/")
+            || dir == "cmd"
+            || dir == "web/src"
+            || dir == "src"
+            || dir.ends_with("/src")
+            || dir.ends_with("/routes")
+            || dir.ends_with("/pages")
+            || dir.ends_with("/app");
+        if is_entrypoint {
+            continue;
+        }
+        let has_incoming = deps.reverse_deps.get(dir).is_some_and(|s| !s.is_empty());
+        if !has_incoming {
+            orphan_modules.push(dir.clone());
+        }
+    }
+    check(
+        orphan_modules.is_empty(),
+        "No orphan modules (every non-entrypoint module is imported)",
+        &format!(
+            "review potentially unused modules: {}",
+            orphan_modules.join(", ")
+        ),
+    );
+
+    // 6. Module cycles visibility (informational even if forbid_cycles is off)
+    let cycles = deps.find_cycles(&cfg.arch_lint.allow_cycle_modules);
+    check(
+        cycles.is_empty(),
+        "No cyclic module dependencies",
+        &format!(
+            "found {} cycle(s): {}",
+            cycles.len(),
+            cycles
+                .iter()
+                .map(|c| c.join(" -> "))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
     );
 
     println!("\naudit summary: {ok_count} ok, {todo_count} recommendation(s)");

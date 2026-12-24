@@ -21,7 +21,13 @@ pub fn run_arch_lint(
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
 ) -> Result<(), String> {
-    if cfg.rules.is_empty() && cfg.file_size.is_none() && cfg.comments.is_none() {
+    if cfg.rules.is_empty()
+        && cfg.file_size.is_none()
+        && cfg.comments.is_none()
+        && !cfg.forbid_cycles
+        && cfg.env_sync.is_none()
+        && cfg.duplicates.is_none()
+    {
         println!("arch-lint: no rules configured ✓");
         return Ok(());
     }
@@ -187,21 +193,49 @@ pub fn run_arch_lint(
         violations.extend(comment_violations);
     }
 
+    if cfg.forbid_cycles {
+        for cyc in deps.find_cycles(&cfg.allow_cycle_modules) {
+            violations.push(ArchViolation {
+                rule: "module-cycle".to_string(),
+                file: cyc.first().cloned().unwrap_or_default(),
+                line: 1,
+                detail: format!("cyclic module dependency: {}", cyc.join(" -> ")),
+                reason: "break circular dependency between modules".to_string(),
+            });
+        }
+    }
+
+    if let Some(e_cfg) = &cfg.env_sync {
+        violations.extend(crate::envsync::check_env_sync(root, e_cfg, codemap_cfg)?);
+    }
+
+    if let Some(d_cfg) = &cfg.duplicates {
+        violations.extend(crate::duplint::check_duplicates(root, d_cfg, codemap_cfg)?);
+    }
+
     if violations.is_empty() {
-        let size_note = cfg
-            .file_size
-            .as_ref()
-            .map(|f| format!(" + file_size<={}", f.max_lines))
-            .unwrap_or_default();
-        let comment_note = if cfg.comments.is_some() {
-            " + comments"
+        let mut extras = Vec::new();
+        if let Some(f) = &cfg.file_size {
+            extras.push(format!("file_size<={}", f.max_lines));
+        }
+        if cfg.comments.is_some() {
+            extras.push("comments".to_string());
+        }
+        if cfg.forbid_cycles {
+            extras.push("no-cycles".to_string());
+        }
+        if cfg.env_sync.is_some() {
+            extras.push("env-sync".to_string());
+        }
+        if let Some(d) = &cfg.duplicates {
+            extras.push(format!("no-dups(>={}L)", d.min_lines));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(" + {}", extras.join(" + "))
         };
-        println!(
-            "arch-lint: {} rule(s){size_note}{comment_note} ok ✓",
-            cfg.rules.len()
-        );
+        println!("arch-lint: {} rule(s){suffix} ok ✓", cfg.rules.len());
         return Ok(());
     }
 
@@ -260,6 +294,10 @@ mod tests {
             }],
             file_size: None,
             comments: None,
+            forbid_cycles: false,
+            allow_cycle_modules: vec![],
+            env_sync: None,
+            duplicates: None,
         };
         let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps).unwrap_err();
         assert!(err.contains("1 violation"));
@@ -286,6 +324,10 @@ mod tests {
                 allow_max,
             }),
             comments: None,
+            forbid_cycles: false,
+            allow_cycle_modules: vec![],
+            env_sync: None,
+            duplicates: None,
         };
         let cm = CodemapConfig {
             include_dirs: vec!["src".into()],

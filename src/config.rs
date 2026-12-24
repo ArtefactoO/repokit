@@ -141,6 +141,45 @@ pub struct ArchLintConfig {
     pub file_size: Option<FileSizeConfig>,
     #[serde(default)]
     pub comments: Option<CommentLintConfig>,
+    #[serde(default)]
+    pub forbid_cycles: bool,
+    #[serde(default)]
+    pub allow_cycle_modules: Vec<String>,
+    #[serde(default)]
+    pub env_sync: Option<EnvSyncConfig>,
+    #[serde(default)]
+    pub duplicates: Option<DuplicateLintConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EnvSyncConfig {
+    #[serde(default)]
+    pub env_file: Option<String>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+    #[serde(default)]
+    pub allow_files: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DuplicateLintConfig {
+    #[serde(default = "default_dup_min_lines")]
+    pub min_lines: usize,
+    #[serde(default)]
+    pub allow_files: Vec<String>,
+}
+
+impl Default for DuplicateLintConfig {
+    fn default() -> Self {
+        Self {
+            min_lines: default_dup_min_lines(),
+            allow_files: Vec::new(),
+        }
+    }
+}
+
+fn default_dup_min_lines() -> usize {
+    18
 }
 
 #[derive(Debug, Default, Deserialize)]
