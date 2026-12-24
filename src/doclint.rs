@@ -4,7 +4,6 @@ use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 use crate::report::ReportIssue;
 
@@ -105,19 +104,26 @@ pub fn collect_doc_lint_issues(
             }
         }
 
-        let mut in_fence = false;
+        let mut fence = None;
         for (idx, line) in content.lines().enumerate() {
             let line_no = idx + 1;
             if line_no < body_start_line {
                 continue;
             }
             let trimmed = line.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fence = !in_fence;
+            let marker = trimmed.chars().next().filter(|ch| matches!(ch, '`' | '~'));
+            let width = marker.map_or(0, |ch| trimmed.chars().take_while(|&c| c == ch).count());
+            if let Some((code, minimum)) = fence {
+                if marker == Some(code) && width >= minimum && trimmed[width..].trim().is_empty() {
+                    fence = None;
+                }
                 continue;
             }
-            if in_fence {
-                continue;
+            if let Some(marker) = marker.filter(|_| width >= 3) {
+                if marker != '`' || !trimmed[width..].contains('`') {
+                    fence = Some((marker, width));
+                    continue;
+                }
             }
 
             if cfg.doc_lint.forbid_line_refs && !line.contains(LINE_REF_ESCAPE) {
@@ -137,7 +143,8 @@ pub fn collect_doc_lint_issues(
             }
 
             if cfg.doc_lint.check_relative_links {
-                for cap in md_link_re.captures_iter(line) {
+                let link_text = mask_code_spans(line);
+                for cap in md_link_re.captures_iter(&link_text) {
                     let raw_target = cap[1].trim();
                     let target = raw_target
                         .split_whitespace()
@@ -147,12 +154,22 @@ pub fn collect_doc_lint_issues(
                     if target.is_empty()
                         || target.starts_with("http://")
                         || target.starts_with("https://")
-                        || target.starts_with("mailto:")
+                        || ["mailto:", "tel:", "data:", "javascript:"]
+                            .iter()
+                            .any(|scheme| {
+                                target
+                                    .get(..scheme.len())
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                            })
                         || target.starts_with('#')
                     {
                         continue;
                     }
-                    let path_part = target.split('#').next().unwrap_or(target);
+                    let path_part = target
+                        .split(['#', '?'])
+                        .next()
+                        .unwrap_or(target)
+                        .replace("%20", " ");
                     if path_part.is_empty() {
                         continue;
                     }
@@ -200,6 +217,35 @@ pub fn collect_doc_lint_issues(
     Ok((files.len(), issues))
 }
 
+fn mask_code_spans(line: &str) -> String {
+    let mut runs = Vec::new();
+    let mut bytes = line.bytes().enumerate().peekable();
+    while let Some((start, byte)) = bytes.next() {
+        if byte != b'`' {
+            continue;
+        }
+        let mut end = start + 1;
+        while bytes.next_if(|&(_, byte)| byte == b'`').is_some() {
+            end += 1;
+        }
+        runs.push(start..end);
+    }
+    let mut masked = line.as_bytes().to_vec();
+    let mut index = 0;
+    while let Some(open) = runs.get(index) {
+        index += 1;
+        if let Some(close) = runs[index..]
+            .iter()
+            .position(|close| close.len() == open.len())
+        {
+            let close = index + close;
+            masked[open.start..runs[close].end].fill(b' ');
+            index = close + 1;
+        }
+    }
+    String::from_utf8(masked).expect("masking complete UTF-8 spans preserves UTF-8")
+}
+
 pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
     let (file_count, issues) = collect_doc_lint_issues(root, cfg, index)?;
     if issues.is_empty() {
@@ -211,7 +257,7 @@ pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), 
     }
 
     for iss in &issues {
-        eprintln!("  [{}] {}: {}", iss.rule, iss.file, iss.detail);
+        eprintln!("{}", crate::seclint::redact(&iss.text()));
     }
     Err(format!("doc-lint found {} issue(s)", issues.len()))
 }
@@ -234,16 +280,7 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, S
 
     let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut matched = std::collections::BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | "node_modules" | "target" | "dist")
-                && !ignore.is_ignored_path(root, e.path())
-        })
-    {
+    for entry in crate::sources::walk(root, root, &ignore) {
         let Ok(entry) = entry else { continue };
         let symlink = entry.file_type().is_symlink();
         if !(entry.file_type().is_file() || symlink && entry.path().is_file()) {

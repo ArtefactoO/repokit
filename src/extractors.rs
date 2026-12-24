@@ -247,13 +247,7 @@ pub fn extract_extra_routes(
         if !base.exists() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&base)
-            .into_iter()
-            .filter_entry(|e| {
-                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
-            })
-            .flatten()
-        {
+        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -284,12 +278,7 @@ pub fn extract_extra_routes(
         if !base.exists() {
             continue;
         }
-        let mut files: Vec<_> = walkdir::WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
-            })
+        let mut files: Vec<_> = crate::sources::walk(root, &base, &ignore)
             .flatten()
             .filter(|e| e.file_type().is_file())
             .map(|e| e.path().to_path_buf())

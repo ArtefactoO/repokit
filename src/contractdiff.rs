@@ -196,6 +196,9 @@ fn sensitive_parameter(name: &str) -> bool {
             | b"apikey"
             | b"api_key"
             | b"credential"
+            | b"signature"
+            | b"x-amz-signature"
+            | b"x-amz-credential"
     )
 }
 
@@ -288,8 +291,8 @@ fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, 
     Ok(deps)
 }
 
-fn sql_changes(src: &str) -> BTreeSet<String> {
-    let mut changes = BTreeSet::new();
+fn sql_changes(src: &str) -> BTreeMap<String, String> {
+    let mut changes = BTreeMap::new();
     for statement in sql::up_statements(src) {
         let tokens = &statement.tokens;
         if let Some((name, body)) = table(tokens, "create") {
@@ -307,31 +310,34 @@ fn sql_changes(src: &str) -> BTreeSet<String> {
                 }) {
                     for definition in top_level(&body[1..end], ",") {
                         if let Some((column, tail)) = column_definition(definition) {
-                            columns.push(format!("{column} {}", tail.join(" ")));
+                            columns.push(sql_definition(&column, tail));
                         }
                         record_check(&mut changes, &name, definition);
                     }
                 }
             }
             if columns.is_empty() {
-                changes.insert(format!("CREATE TABLE {name}"));
+                let definition = format!("CREATE TABLE {name}");
+                changes.insert(definition.clone(), definition);
             } else {
-                changes.insert(format!("CREATE TABLE {name} ({})", columns.join(", ")));
+                let (raw, display): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+                changes.insert(
+                    format!("CREATE TABLE {name} ({})", raw.join(", ")),
+                    format!("CREATE TABLE {name} ({})", display.join(", ")),
+                );
             }
         }
         for name in sql::dropped_tables(tokens) {
-            changes.insert(format!("DROP TABLE {name}"));
+            let definition = format!("DROP TABLE {name}");
+            changes.insert(definition.clone(), definition);
         }
         if let Some((name, actions)) = table(tokens, "alter") {
             for action in top_level(actions, ",") {
                 for (keyword, label) in [("add", "ADD"), ("drop", "DROP"), ("alter", "ALTER")] {
                     if let Some((column, tail)) = column_action(action, keyword) {
-                        let description = if !tail.is_empty() {
-                            format!(" {}", tail.join(" "))
-                        } else {
-                            String::new()
-                        };
-                        changes.insert(format!("{label} COLUMN {name}.{column}{description}"));
+                        let (raw, display) =
+                            sql_definition(&format!("{label} COLUMN {name}.{column}"), tail);
+                        changes.insert(raw, display);
                     }
                 }
                 record_check(&mut changes, &name, skip(action, &["add"]));
@@ -341,9 +347,53 @@ fn sql_changes(src: &str) -> BTreeSet<String> {
     changes
 }
 
-fn record_check(changes: &mut BTreeSet<String>, table: &str, definition: &[String]) {
+fn sql_definition(label: &str, tokens: &[String]) -> (String, String) {
+    if tokens.is_empty() {
+        (label.into(), label.into())
+    } else {
+        // Compare original definitions internally so a default-only edit remains visible.
+        (
+            format!("{label} {}", tokens.join(" ")),
+            format!("{label} {}", safe_sql_definition(tokens)),
+        )
+    }
+}
+
+fn safe_sql_definition(tokens: &[String]) -> String {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut default = false;
+    for (index, token) in tokens.iter().enumerate() {
+        let next = tokens.get(index + 1).map(String::as_str);
+        let constraint = match token.as_str() {
+            "not" => next == Some("null"),
+            "primary" => next == Some("key"),
+            "constraint" | "check" | "unique" | "references" | "generated" => true,
+            _ => false,
+        };
+        if default && depth == 0 && constraint {
+            default = false;
+        }
+        if !default {
+            parts.push(token.as_str());
+            if depth == 0 && token == "default" {
+                parts.push("<redacted>");
+                default = true;
+            }
+        }
+        match token.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
+fn record_check(changes: &mut BTreeMap<String, String>, table: &str, definition: &[String]) {
     if has_top_level(definition, &["check"]) {
-        changes.insert(format!("CHECK {table} {}", definition.join(" ")));
+        let (raw, display) = sql_definition(&format!("CHECK {table}"), definition);
+        changes.insert(raw, display);
     }
 }
 
@@ -351,9 +401,15 @@ fn sql_diff(old: &str, new: &str) -> Vec<String> {
     let before = sql_changes(old);
     let after = sql_changes(new);
     before
-        .difference(&after)
-        .map(|s| format!("- {s}"))
-        .chain(after.difference(&before).map(|s| format!("+ {s}")))
+        .iter()
+        .filter(|(raw, _)| !after.contains_key(*raw))
+        .map(|(_, display)| format!("- {display}"))
+        .chain(
+            after
+                .iter()
+                .filter(|(raw, _)| !before.contains_key(*raw))
+                .map(|(_, display)| format!("+ {display}")),
+        )
         .collect()
 }
 
@@ -411,6 +467,19 @@ mod tests {
         }
         assert!(diff.iter().any(|s| s.starts_with("+ CHECK new")));
         assert!(!diff.iter().any(|s| s.contains("DROP TABLE new")));
+    }
+
+    #[test]
+    fn reports_default_only_edits_without_values() {
+        let old = "CREATE TABLE example (name bool DEFAULT NOT parse('old-secret') NOT NULL);";
+        let new = "CREATE TABLE example (name bool DEFAULT NOT parse('new-secret') NOT NULL);";
+        assert_eq!(
+            sql_diff(old, new),
+            [
+                "- CREATE TABLE example (name bool default <redacted> not null)",
+                "+ CREATE TABLE example (name bool default <redacted> not null)"
+            ]
+        );
     }
 
     #[test]

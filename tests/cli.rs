@@ -862,7 +862,7 @@ adrs_dir = "docs/adr"
 migrations_dir = "migrations"
 
 [doc_lint]
-files = ["docs/**/*.md"]
+include = ["docs/**/*.md"]
 
 [arch_lint.file_size]
 max_lines = 10
@@ -875,10 +875,11 @@ check_doc_refs = true
 forbid_fixed_sleep = true
 
 [arch_lint.security]
-forbid_hardcoded_secrets = true
+forbid_secrets = true
 
 [arch_lint.sql_safety]
-forbid_drop = true
+forbid_drop_table = true
+forbid_drop_column = true
 "#,
     );
     repo.file("docs/adr/0001-init.md", "# ADR-0001\n");
@@ -1024,3 +1025,6 @@ mod wave2_review;
 
 #[path = "wave2/round2.rs"]
 mod wave2_round2;
+
+#[path = "audit_v052/cases.rs"]
+mod audit_v052;

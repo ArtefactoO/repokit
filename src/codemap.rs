@@ -51,9 +51,10 @@ pub fn render_codemap(
         if let Some(note) = cfg.codemap.module_notes.get(&module.dir) {
             details.push(note.clone());
         } else if let Some(doc) = &module.doc_summary {
+            let doc = crate::seclint::redact(doc).into_owned();
             let summary = references
                 .as_ref()
-                .map_or_else(|| doc.clone(), |refs| refs.strip_missing(doc));
+                .map_or_else(|| doc.clone(), |refs| refs.strip_missing(&doc));
             if !summary.is_empty() {
                 let display = if summary.chars().count() > 130 {
                     let end = if references.is_some() {
@@ -332,7 +333,7 @@ pub fn render_codemap(
     while out.ends_with("\n\n") {
         out.pop();
     }
-    Ok(out)
+    Ok(crate::seclint::redact(&out).into_owned())
 }
 
 pub fn run_codemap(
@@ -382,12 +383,14 @@ pub fn codemap_status(
         )));
     }
 
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    if output_override.is_some() {
+        crate::atomicfile::write_report(&out_path, rendered.as_bytes()).map(|()| {
+            crate::gitignore::GitIgnore::invalidate(root);
+        })
+    } else {
+        crate::atomicfile::write_project(root, Path::new(out_rel), rendered.as_bytes(), None)
     }
-    crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
-        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     Ok(Ok(format!(
         "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
         out_rel,
@@ -401,7 +404,7 @@ pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), Str
     let index = crate::indexer::build_merge_index(root, &cfg.codemap)?;
     let deps = crate::deps::build_dep_graph(root, &cfg.codemap, &index)?;
     let rendered = render_codemap(root, cfg, &index, &deps)?;
-    crate::atomicfile::write(output, rendered.as_bytes(), None)
+    crate::atomicfile::write_report(output, rendered.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", output.display()))
 }
 

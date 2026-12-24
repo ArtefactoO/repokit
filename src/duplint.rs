@@ -1,13 +1,12 @@
 use crate::archlint::build_globset;
 use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, DuplicateLintConfig};
-use crate::indexer::language_for_ext;
+use crate::sources::language;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use tree_sitter::{Node, Parser};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 struct FnOccurrence {
@@ -38,20 +37,13 @@ pub fn check_duplicates(
         if !base.exists() {
             continue;
         }
-        for entry in WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
-            })
-            .flatten()
-        {
+        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            let Some(ts_lang) = language_for_ext(ext) else {
+            let Some(ts_lang) = language(ext) else {
                 continue;
             };
             let Ok(rel_path) = path.strip_prefix(root) else {
@@ -215,7 +207,11 @@ fn collect_file_functions(
 
 fn extract_function_node<'a>(node: Node<'a>, src: &str) -> Option<(String, Node<'a>)> {
     match node.kind() {
-        "function_declaration" | "method_declaration" | "function_definition" | "function_item" => {
+        "function_declaration"
+        | "method_declaration"
+        | "method_definition"
+        | "function_definition"
+        | "function_item" => {
             let name = node
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(src.as_bytes()).ok())
@@ -242,7 +238,12 @@ fn extract_function_node<'a>(node: Node<'a>, src: &str) -> Option<(String, Node<
 }
 
 fn normalize_ast(ext: &str, body: Node<'_>, src: &str, literals: bool) -> Vec<String> {
-    let mut tokens = vec![ext.to_string()];
+    let language = match ext {
+        "tsx" | "mts" => "ts",
+        "jsx" | "mjs" | "cjs" => "js",
+        _ => ext,
+    };
+    let mut tokens = vec![language.to_owned()];
     let mut stack = vec![body];
     while let Some(n) = stack.pop() {
         let kind = n.kind();
@@ -379,7 +380,7 @@ function two() {
     return 4;
 }
 "#;
-        let lang = language_for_ext("ts").unwrap();
+        let lang = language("ts").unwrap();
         let mut functions = Vec::new();
         let mut cfg = DuplicateLintConfig {
             min_lines: 2,
@@ -419,7 +420,7 @@ return [options.count, options.value, ...values];
         };
         collect_file_functions(
             "ts",
-            &language_for_ext("ts").unwrap(),
+            &language("ts").unwrap(),
             "src/test.ts",
             &source,
             &cfg,
@@ -459,7 +460,7 @@ return [options.count, options.value, ...values];
             for source in functions {
                 collect_file_functions(
                     ext,
-                    &language_for_ext(ext).unwrap(),
+                    &language(ext).unwrap(),
                     "test",
                     source,
                     &DuplicateLintConfig {

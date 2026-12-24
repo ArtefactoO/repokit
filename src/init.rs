@@ -50,11 +50,28 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         .find(|p| root.join(p).is_file());
 
     // 1. Write .repokit.toml
+    let check_destination = |file: &str| {
+        crate::atomicfile::project_path(root, Path::new(file))
+            .map_err(|err| format!("failed to write {file}: {err}"))
+    };
+    let write = |file: &str, content: &str| {
+        crate::atomicfile::write_project(root, Path::new(file), content.as_bytes(), None)
+            .map_err(|err| format!("failed to write {file}: {err}"))
+    };
+    for file in [
+        ".repokit.toml",
+        "AGENTS.md",
+        ".agents/hooks.json",
+        ".claude/settings.json",
+        ".codex/hooks.json",
+    ] {
+        check_destination(file)?;
+    }
     let cfg_path = root.join(".repokit.toml");
     if !cfg_path.exists() || force {
         let mut toml = String::new();
         let _ = writeln!(toml, "[project]");
-        let _ = writeln!(toml, "name = \"{project_name}\"");
+        let _ = writeln!(toml, "name = {}", toml::Value::String(project_name.clone()));
         let _ = writeln!(toml, "summary = \"TODO: one-line project summary\"\n");
 
         let _ = writeln!(toml, "[codemap]");
@@ -105,9 +122,28 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         }
 
         let _ = writeln!(toml, "[doc_lint]");
+        let mut docs = vec!["AGENTS.md", "README.md"];
+        for (dir, pattern) in [
+            ("docs", "docs/**/*.md"),
+            ("internal", "internal/*/AGENTS.md"),
+            ("web", "web/AGENTS.md"),
+            ("src", "src/**/AGENTS.md"),
+            ("crates", "crates/**/AGENTS.md"),
+            ("apps", "apps/**/AGENTS.md"),
+            ("services", "services/**/AGENTS.md"),
+        ] {
+            if root.join(dir).is_dir() {
+                docs.push(pattern);
+            }
+        }
         let _ = writeln!(
             toml,
-            "include = [\"AGENTS.md\", \"README.md\", \"docs/**/*.md\", \"internal/*/AGENTS.md\", \"web/AGENTS.md\"]"
+            "include = {}",
+            toml::Value::Array(
+                docs.into_iter()
+                    .map(|doc| toml::Value::String(doc.into()))
+                    .collect()
+            )
         );
         let _ = writeln!(toml, "forbid_line_refs = true");
         let _ = writeln!(toml, "check_relative_links = true");
@@ -143,8 +179,7 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
             let _ = writeln!(toml, "[[doctor.tools]]\nname = \"python3\"\nrequired = true\nversion_args = [\"--version\"]\n");
         }
 
-        fs::write(&cfg_path, toml)
-            .map_err(|e| format!("failed to write {}: {e}", cfg_path.display()))?;
+        write(".repokit.toml", &toml)?;
         println!("init: created .repokit.toml");
     } else {
         println!("init: .repokit.toml already exists (skipped)");
@@ -156,7 +191,7 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         let skeleton = format!(
             "# {project_name} — Agent Guide\n\n## Start Here\n\n- Start with [docs/CODEMAP.md](docs/CODEMAP.md) for modules, dependencies, routes, DB tables, and ADRs.\n- Setup and commands: [README.md](README.md).\n\n## Core Invariants\n\n- Avoid code duplication: check [docs/CODEMAP.md](docs/CODEMAP.md) and reuse existing helpers, UI primitives, and tokens before creating new ones.\n- Keep files focused (enforced by `[arch_lint.file_size]` in `.repokit.toml`).\n\n## Verification\n\n- Before committing: run `./scripts/repokit sync` (updates `docs/CODEMAP.md` and verifies `doc-lint` + `arch-lint`).\n"
         );
-        fs::write(&agents_path, skeleton).map_err(|e| format!("failed to write AGENTS.md: {e}"))?;
+        write("AGENTS.md", &skeleton)?;
         println!("init: created AGENTS.md");
     }
 
@@ -165,7 +200,9 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     {
         let claude_path = root.join("CLAUDE.md");
         if !claude_path.exists() && fs::symlink_metadata(&claude_path).is_err() {
-            let _ = std::os::unix::fs::symlink("AGENTS.md", &claude_path);
+            std::os::unix::fs::symlink("AGENTS.md", check_destination("CLAUDE.md")?)
+                .map_err(|err| format!("failed to create CLAUDE.md: {err}"))?;
+            crate::gitignore::GitIgnore::invalidate(root);
             println!("init: created CLAUDE.md -> AGENTS.md");
         }
     }
@@ -173,31 +210,28 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     // 4. Create agent Stop hooks if missing (Antigravity, Claude Code, Codex)
     let agy_hooks = root.join(".agents/hooks.json");
     if !agy_hooks.exists() {
-        let _ = fs::create_dir_all(root.join(".agents"));
-        let _ = fs::write(
-            &agy_hooks,
+        write(".agents/hooks.json",
             "{\n  \"repokit\": {\n    \"Stop\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"../scripts/repokit hook-stop --format agy --sync\",\n        \"timeout\": 15\n      }\n    ]\n  }\n}\n",
-        );
+        )?;
         println!("init: created .agents/hooks.json");
     }
     let claude_settings = root.join(".claude/settings.json");
     if !claude_settings.exists() {
-        let _ = fs::create_dir_all(root.join(".claude"));
-        let _ = fs::write(
-            &claude_settings,
+        write(".claude/settings.json",
             "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"./scripts/repokit hook-stop --format claude --sync\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
-        );
+        )?;
         println!("init: created .claude/settings.json");
     }
     let codex_hooks = root.join(".codex/hooks.json");
     if !codex_hooks.exists() {
-        let _ = fs::create_dir_all(root.join(".codex"));
-        let _ = fs::write(
-            &codex_hooks,
+        write(".codex/hooks.json",
             "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"./scripts/repokit hook-stop --format codex --sync\",\n            \"timeout\": 15,\n            \"statusMessage\": \"Checking CODEMAP, docs, and architecture rules\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
-        );
+        )?;
         println!("init: created .codex/hooks.json");
     }
 
+    if !root.join("scripts/repokit").is_file() {
+        println!("init: Stop hooks require scripts/repokit (see repository setup instructions)");
+    }
     Ok(())
 }

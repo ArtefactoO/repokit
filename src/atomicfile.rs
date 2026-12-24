@@ -1,58 +1,186 @@
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-pub fn write(path: &Path, contents: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
-    replace_with(path, expected, |file| file.write_all(contents))
-}
-
-fn replace_with(
+pub fn write_project(
+    root: &Path,
     path: &Path,
+    contents: &[u8],
     expected: Option<&[u8]>,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let path = match path.canonicalize() {
-        Ok(path) => path,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path.to_owned(),
-        Err(e) => return Err(e),
+    let path = project_path(root, path)?;
+    replace_entry(&path, expected, |file| file.write_all(contents))?;
+    crate::gitignore::GitIgnore::invalidate(root);
+    Ok(())
+}
+
+pub fn project_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
+    let real_root = root.canonicalize()?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(root)
+            .or_else(|_| path.strip_prefix(&real_root))
+            .map_err(|_| invalid("destination must be inside the project"))?
+    } else {
+        path
     };
-    replace_entry(&path, expected, false, write)
-}
-
-/// Replace the named report entry without following a final symlink.
-pub fn write_report(path: &Path, contents: &[u8]) -> io::Result<()> {
-    replace_entry(path, None, true, |file| file.write_all(contents))
-}
-
-fn report_metadata(path: &Path) -> io::Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "report destination must be a regular file",
+    if !relative
+        .components()
+        .any(|component| matches!(component, Component::Normal(_)))
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(invalid(
+            "destination must be inside the project and may not contain parent traversal",
         ));
+    }
+    let path = real_root.join(relative);
+    validate_path(&path, false)?;
+    Ok(path)
+}
+
+pub fn write_report(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.canonicalize()?.join(path)
+    };
+    validate_path(&path, false)?;
+    replace_entry(&path, None, |file| file.write_all(contents))
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn validate_path(path: &Path, create: bool) -> io::Result<Option<fs::Metadata>> {
+    let mut parts = path.components().peekable();
+    let mut prefix = PathBuf::new();
+    let mut metadata = None;
+    while let Some(component) = parts.next() {
+        prefix.push(component);
+        if matches!(component, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        let directory = parts.peek().is_some();
+        metadata = match fs::symlink_metadata(&prefix) {
+            Ok(info) if (directory && info.is_dir()) || (!directory && info.is_file()) => Some(info),
+            Ok(_) => return Err(invalid("destination requires ordinary directories and a regular file; symlinks are forbidden")),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if directory && create {
+                    match fs::create_dir(&prefix) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(&prefix)?.is_dir() => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                None
+            }
+            Err(err) => return Err(err),
+        };
     }
     Ok(metadata)
 }
 
+#[cfg(unix)]
 fn replace_entry(
     path: &Path,
     expected: Option<&[u8]>,
-    report: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
-    let permissions = match if report {
-        report_metadata(path)
-    } else {
-        fs::metadata(path)
-    } {
-        Ok(info) => Some(info.permissions()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+    use rustix::fs::{
+        fchmod, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
     };
+    use rustix::io::Errno;
+    use std::io::Read;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("destination needs a file name"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("destination needs a parent"))?;
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = open("/", directory, Mode::empty())?;
+    for component in parent.components().skip(1) {
+        let part = component.as_os_str();
+        fd = match openat(&fd, part, directory, Mode::empty()) {
+            Ok(child) => child,
+            Err(Errno::NOENT) => {
+                match mkdirat(&fd, part, Mode::from_raw_mode(0o777)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                openat(&fd, part, directory, Mode::empty())?
+            }
+            Err(err) => return Err(err.into()),
+        };
+    }
+
+    let mode = || match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => {
+            Ok(Some(Mode::from_raw_mode(info.st_mode)))
+        }
+        Ok(_) => Err(invalid(
+            "destination must be a regular file; symlinks are forbidden",
+        )),
+        Err(Errno::NOENT) => Ok(None),
+        Err(err) => Err(err.into()),
+    };
+    let permissions = mode()?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let (temporary, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = format!(".repokit-{}-{id}.tmp", std::process::id());
+        match openat(&fd, temp.as_str(), flags, Mode::from_raw_mode(0o666)) {
+            Ok(file) => break (temp, File::from(file)),
+            Err(Errno::EXIST) => continue,
+            Err(err) => return Err(err.into()),
+        };
+    };
+
+    let result = (|| {
+        if let Some(permissions) = permissions {
+            fchmod(&file, permissions)?;
+        }
+        write(&mut file)?;
+        file.sync_all()?;
+        mode()?;
+        if let Some(expected) = expected {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let file = File::from(openat(&fd, name, flags, Mode::empty())?);
+            let mut current = Vec::new();
+            if !file.metadata()?.is_file() {
+                return Err(invalid("destination must be a regular file"));
+            }
+            file.take(expected.len() as u64 + 1)
+                .read_to_end(&mut current)?;
+            if current != expected {
+                return Err(io::Error::other("target changed before replacement"));
+            }
+        }
+        renameat(&fd, temporary.as_str(), &fd, name)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(&fd, temporary.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn replace_entry(
+    path: &Path,
+    expected: Option<&[u8]>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    validate_path(path, false)?;
+    let permissions = validate_path(path, true)?.map(|info| info.permissions());
     let (temporary, mut file) = loop {
         let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let temporary = path.with_file_name(format!(".repokit-{}-{id}.tmp", std::process::id()));
@@ -73,16 +201,10 @@ fn replace_entry(
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
+        validate_path(path, false)?;
         if let Some(expected) = expected {
             if fs::read(path)? != expected {
                 return Err(io::Error::other("target changed before replacement"));
-            }
-        }
-        if report {
-            match report_metadata(path) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
             }
         }
         // rename replaces the directory entry, even if it changes to a symlink.
@@ -102,7 +224,7 @@ mod tests {
     fn failed_write_preserves_target_and_removes_only_temporary_file() {
         let root = std::env::temp_dir().join(format!("repokit-atomic-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let target = root.join("CODEMAP.md");
+        let target = root.canonicalize().unwrap().join("CODEMAP.md");
         fs::write(&target, b"original").unwrap();
         #[cfg(unix)]
         {
@@ -110,14 +232,14 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
         }
         let permissions = fs::metadata(&target).unwrap().permissions();
-        let result = replace_with(&target, None, |file| {
+        let result = replace_entry(&target, None, |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("simulated write failure"))
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        write(&target, b"replacement", None).unwrap();
+        write_project(&root, &target, b"replacement", None).unwrap();
         assert_eq!(fs::metadata(&target).unwrap().permissions(), permissions);
         fs::remove_dir_all(root).unwrap();
     }

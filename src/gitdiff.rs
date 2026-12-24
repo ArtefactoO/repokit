@@ -99,6 +99,10 @@ pub fn repo_path(mut path: &str) -> &str {
     }
 }
 
+pub fn normalized_path(path: &str) -> String {
+    repo_path(&path.replace('\\', "/")).to_owned()
+}
+
 pub fn merge_base(root: &Path, base: &str) -> Result<String, String> {
     let commit = git(
         root,
@@ -149,7 +153,7 @@ impl Changes {
             patch(root, head)?
         } else {
             // The empty tree can be compared to the index and worktree before the first commit.
-            let empty = git(root, &["hash-object", "-t", "tree", "/dev/null"])?;
+            let empty = git(root, &["hash-object", "-t", "tree", "--stdin"])?;
             patch(root, String::from_utf8_lossy(&empty).trim())?
         };
         let (committed, baseline) = if let Some(base) = base {

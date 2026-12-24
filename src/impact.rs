@@ -1,9 +1,7 @@
 use crate::config::Config;
-use crate::deps::DepGraph;
 use crate::docrefs::DocRefs;
 use crate::frontend::extract_api_consumers;
 use crate::gitdiff::Changes;
-use globset::{Glob, GlobSetBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -26,6 +24,39 @@ pub fn run_affected(
     if changes.files.is_empty() {
         return Ok(());
     }
+    let Impact {
+        modules,
+        seeds,
+        downstream,
+    } = analyze(root, cfg, &changes)?;
+    for module in seeds.union(&downstream) {
+        let Some(langs) = modules.get(module) else {
+            continue;
+        };
+        match format {
+            AffectedFormat::Raw => println!("{module}"),
+            AffectedFormat::Go if langs.contains("go") => {
+                if module == "." {
+                    println!(".");
+                } else {
+                    println!("./{module}");
+                }
+            }
+            AffectedFormat::Vitest if langs.contains("ts") => println!("{module}"),
+            AffectedFormat::Pytest if langs.contains("py") => println!("{module}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct Impact {
+    modules: BTreeMap<String, BTreeSet<&'static str>>,
+    seeds: BTreeSet<String>,
+    downstream: BTreeSet<String>,
+}
+
+fn analyze(root: &Path, cfg: &Config, changes: &Changes) -> Result<Impact, String> {
     let files: BTreeSet<_> = crate::sources::files(root, &cfg.codemap.include_dirs)
         .into_iter()
         .filter(|file| affected_language(file).is_some())
@@ -48,17 +79,24 @@ pub fn run_affected(
             && dirs.iter().any(|dir| path.starts_with(dir))
     };
     let mut original_files = BTreeSet::new();
+    let mut original_go_manifests = BTreeSet::new();
     if let Some(baseline) = changes.baseline.as_deref().filter(|_| {
         changes
             .files
             .iter()
-            .any(|file| in_scope(file) && !root.join(file).is_file())
+            .any(|file| in_scope(file) || manifest_language(file, cfg).is_some())
     }) {
         let entries = baseline_blobs(root, baseline, in_scope)?;
         original_files.extend(
             entries
                 .keys()
-                .filter(|file| file.as_str() != "go.mod")
+                .filter(|file| affected_language(file).is_some())
+                .cloned(),
+        );
+        original_go_manifests.extend(
+            entries
+                .keys()
+                .filter(|file| file.rsplit('/').next() == Some("go.mod"))
                 .cloned(),
         );
         let blobs =
@@ -73,52 +111,65 @@ pub fn run_affected(
                 .extend(dependents);
         }
     }
-    let manifests = cfg
-        .codemap
-        .package_json
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once("package.json"))
-        .filter(|file| root.join(file).is_file() || changes.files.contains(*file));
-    let packages: BTreeSet<_> = manifests.collect();
     let mut seeds = BTreeSet::new();
     for file in &changes.files {
-        let parent = Path::new(file)
-            .parent()
-            .and_then(Path::to_str)
-            .unwrap_or("");
-        let dir = crate::gitdiff::repo_path(parent);
+        let dir = crate::deps::module_dir(file);
         if files.contains(file) || original_files.contains(file) {
             seeds.insert(dir.to_owned());
         }
-        if packages.contains(file.as_str()) {
-            seeds.insert(dir.into());
-            if root.join(file).is_file() {
-                modules.entry(dir.into()).or_default().insert("ts");
-            }
-        }
-    }
-
-    let downstream = deps.transitive_dependents(&seeds);
-    for module in seeds.union(&downstream) {
-        let Some(langs) = modules.get(module) else {
+        let Some(language) = manifest_language(file, cfg) else {
             continue;
         };
-        match format {
-            AffectedFormat::Raw => println!("{module}"),
-            AffectedFormat::Go if langs.contains("go") => {
-                if module == "." {
-                    println!(".");
-                } else {
-                    println!("./{module}");
-                }
+        let in_module = |module: &str| dir == "." || Path::new(module).starts_with(dir);
+        for (module, languages) in &modules {
+            if !languages.contains(language) || !in_module(module) {
+                continue;
             }
-            AffectedFormat::Vitest if langs.contains("ts") => println!("{module}"),
-            AffectedFormat::Pytest if langs.contains("py") => println!("{module}"),
-            _ => {}
+            let nested_go = language == "go"
+                && Path::new(module)
+                    .ancestors()
+                    .map(|dir| crate::gitdiff::normalized_path(&dir.to_string_lossy()))
+                    .take_while(|ancestor| ancestor != dir)
+                    .any(|ancestor| {
+                        let manifest = format!("{ancestor}/go.mod");
+                        root.join(&manifest).is_file() || original_go_manifests.contains(&manifest)
+                    });
+            if !nested_go {
+                seeds.insert(module.clone());
+            }
+        }
+        if language == "ts"
+            && (file.ends_with("/package.json")
+                || file == "package.json"
+                || cfg.codemap.package_json.as_deref() == Some(file))
+        {
+            seeds.insert(dir.into());
+            if root.join(file).is_file() {
+                modules.entry(dir.into()).or_default().insert(language);
+            }
         }
     }
-    Ok(())
+    let downstream = deps.transitive_dependents(&seeds);
+    Ok(Impact {
+        modules,
+        seeds,
+        downstream,
+    })
+}
+
+fn manifest_language(file: &str, cfg: &Config) -> Option<&'static str> {
+    if cfg.codemap.package_json.as_deref() == Some(file) {
+        return Some("ts");
+    }
+    let name = file.rsplit('/').next()?;
+    match name {
+        "go.mod" | "go.sum" => Some("go"),
+        "Cargo.toml" | "Cargo.lock" => Some("rs"),
+        "package.json" | "pnpm-lock.yaml" | "package-lock.json" => Some("ts"),
+        "pyproject.toml" => Some("py"),
+        name if name.starts_with("requirements") && name.ends_with(".txt") => Some("py"),
+        _ => None,
+    }
 }
 
 fn baseline_blobs(
@@ -134,7 +185,7 @@ fn baseline_blobs(
     {
         let record = String::from_utf8_lossy(record);
         let (meta, file) = record.split_once('\t').ok_or("invalid git ls-tree entry")?;
-        if file != "go.mod" && !in_scope(file) {
+        if file.rsplit('/').next() != Some("go.mod") && !in_scope(file) {
             continue;
         }
         let mut fields = meta.split_whitespace();
@@ -216,13 +267,11 @@ fn security_path(file: &str) -> bool {
 pub fn run_impact(
     root: &Path,
     cfg: &Config,
-    known_modules: &BTreeSet<String>,
-    deps: &DepGraph,
     base_ref: Option<&str>,
     brief: bool,
 ) -> Result<(), String> {
     let changes = Changes::collect(root, base_ref)?;
-    let changed_files = changes.files;
+    let changed_files = &changes.files;
     if changed_files.is_empty() {
         if brief {
             println!("# Impact brief\n\nNo changed files detected.");
@@ -232,36 +281,19 @@ pub fn run_impact(
         return Ok(());
     }
 
-    let mut changed_modules = BTreeSet::new();
-    for f in &changed_files {
-        if !is_source(f) {
-            continue;
-        }
-        if let Some(parent) = Path::new(f).parent() {
-            let dir = parent.to_string_lossy().replace('\\', "/");
-            if !dir.is_empty() && known_modules.contains(&dir) {
-                changed_modules.insert(dir);
-            }
-        }
-    }
-
-    let downstream = deps.transitive_dependents(&changed_modules);
+    let Impact {
+        seeds: changed_modules,
+        downstream,
+        ..
+    } = analyze(root, cfg, &changes)?;
 
     // Match doc owners + domain AGENTS.md
     let mut docs_to_check = BTreeSet::new();
     for owner in &cfg.impact.doc_owners {
-        let mut b = GlobSetBuilder::new();
-        for p in &owner.paths {
-            if let Ok(g) = Glob::new(p) {
-                b.add(g);
-            }
-        }
-        if let Ok(gs) = b.build() {
-            if changed_files.iter().any(|f| gs.is_match(f)) {
-                for d in &owner.docs {
-                    docs_to_check.insert(d.clone());
-                }
-            }
+        let paths = crate::archlint::build_globset(&owner.paths)
+            .map_err(|err| format!("impact.doc_owners: {err}"))?;
+        if changed_files.iter().any(|file| paths.is_match(file)) {
+            docs_to_check.extend(owner.docs.iter().cloned());
         }
     }
     for m in changed_modules.iter().chain(downstream.iter()) {
@@ -293,7 +325,7 @@ pub fn run_impact(
     let contracts = crate::contractdiff::collect(
         root,
         &cfg.codemap,
-        &changed_files,
+        changed_files,
         changes.baseline.as_deref(),
         brief,
     )?;
@@ -303,7 +335,9 @@ pub fn run_impact(
             while let Some(parent) = dir {
                 let candidate = parent.join("AGENTS.md");
                 if root.join(&candidate).is_file() {
-                    docs_to_check.insert(candidate.to_string_lossy().into_owned());
+                    docs_to_check.insert(crate::gitdiff::normalized_path(
+                        &candidate.to_string_lossy(),
+                    ));
                 }
                 dir = parent.parent();
             }
@@ -316,16 +350,16 @@ pub fn run_impact(
         }
         println!("# Impact brief\n\n## Summary\n\n{} changed file(s), {} changed module(s), {} downstream module(s).",
             changed_files.len(), changed_modules.len(), downstream.len());
-        list("Changed files", &changed_files, 20);
+        list("Changed files", changed_files, 20);
         list("Changed modules", &changed_modules, 20);
         list("Transitive blast radius", &downstream, 20);
         print_contracts(&contracts, true);
-        if coverage_signal(cfg, &changed_files)? {
+        if coverage_signal(cfg, changed_files)? {
             println!("\n### Test Coverage Signal\n\nContract or security-sensitive files changed with no test files in the diff.");
         }
         let mut critical = BTreeSet::new();
         if let Some(size) = &cfg.arch_lint.file_size {
-            for file in &changed_files {
+            for file in changed_files {
                 let allowed = size.allow_max.get(file);
                 let Some(limit) = crate::archlint::file_size_budget(file, &cfg.codemap, size, true)
                 else {
@@ -395,13 +429,6 @@ pub fn run_impact(
     Ok(())
 }
 
-fn is_source(file: &str) -> bool {
-    matches!(
-        Path::new(file).extension().and_then(|ext| ext.to_str()),
-        Some("go" | "ts" | "tsx" | "mts" | "py" | "rs")
-    )
-}
-
 fn list(title: &str, values: &BTreeSet<String>, limit: usize) {
     println!("\n### {title}\n");
     if values.is_empty() {
@@ -441,9 +468,9 @@ fn print_contracts(contracts: &[(String, Vec<String>)], brief: bool) {
         for item in items.iter().take(limit) {
             if brief {
                 let prefix = if item.starts_with("  ") { "  " } else { "" };
-                println!("{prefix}- {item}", item = item.trim());
+                println!("{prefix}- {}", crate::seclint::redact(item.trim()));
             } else {
-                println!("    {item}");
+                println!("    {}", crate::seclint::redact(item));
             }
         }
         if items.len() > limit {

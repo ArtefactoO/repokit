@@ -4,11 +4,13 @@ use crate::gitdiff::Changes;
 use crate::sources::{self, arguments, closing, extension, Source};
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_true")]
     pub forbid_secrets: bool,
@@ -30,7 +32,7 @@ pub struct Config {
 
 fn secret_pattern() -> &'static Regex {
     static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----").unwrap()
+        Regex::new(r"(?:gh[psruo]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-(?:(?:proj|ant|svcacct)-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) PRIVATE KEY|PGP PRIVATE KEY BLOCK|PRIVATE KEY)-----").unwrap()
     });
     &PATTERN
 }
@@ -85,6 +87,31 @@ pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
+    let ranges = secret_ranges(text);
+    if ranges.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(redact_slice(text, 0, &ranges))
+}
+
+pub fn redact_slice(text: &str, offset: usize, ranges: &[Range<usize>]) -> String {
+    let mut redacted = String::new();
+    let mut cursor = 0;
+    for range in &ranges[ranges.partition_point(|range| range.end <= offset)..] {
+        if range.start >= offset + text.len() {
+            break;
+        }
+        let start = range.start.saturating_sub(offset);
+        let end = (range.end - offset).min(text.len());
+        redacted.push_str(&text[cursor..start]);
+        redacted.push_str("[REDACTED_SECRET]");
+        cursor = end;
+    }
+    redacted.push_str(&text[cursor..]);
+    redacted
+}
+
 struct Rule {
     name: &'static str,
     reason: &'static str,
@@ -93,7 +120,6 @@ struct Rule {
 }
 
 enum Scope {
-    Raw,
     Code,
     Argument(Regex),
     GoSql(Regex),
@@ -108,16 +134,12 @@ struct Finding {
 }
 
 impl Rule {
-    fn hits(&self, text: &str, source: &Source) -> Vec<Finding> {
-        if matches!(self.scope, Scope::Raw) {
-            return secret_ranges(text)
-                .into_iter()
-                .map(|range| Finding {
-                    position: range.start,
-                    expression: range,
-                })
-                .collect();
-        }
+    fn hits(
+        &self,
+        text: &str,
+        source: &Source,
+        package_consts: Option<&BTreeSet<String>>,
+    ) -> Vec<Finding> {
         if matches!(self.scope, Scope::JsTls) {
             return sources::descendants(source.tree.root_node())
                 .filter_map(|node| {
@@ -135,21 +157,13 @@ impl Rule {
                 })
                 .collect();
         }
-        let search = if matches!(self.scope, Scope::Raw) {
-            text
-        } else {
-            &source.code
-        };
+        let search = &source.code;
         self.matcher
             .find_iter(search)
             .filter_map(|hit| {
-                let call = if matches!(self.scope, Scope::Raw) {
-                    None
-                } else {
-                    sources::enclosing_call(source, hit.range())
-                };
+                let call = sources::enclosing_call(source, hit.range());
                 let location = match &self.scope {
-                    Scope::Raw | Scope::Code => Some(hit.range()),
+                    Scope::Code => Some(hit.range()),
                     Scope::JsTls => unreachable!(),
                     Scope::Argument(matcher) => {
                         let opening = hit.end() - 1;
@@ -164,19 +178,35 @@ impl Rule {
                         let first = *args.first()?;
                         let context = hit.as_str().contains("Context")
                             || go_context(call, first, &source.uncommented);
-                        let query = args.get(usize::from(context))?.byte_range();
-                        formatted.is_match(&search[query.clone()]).then_some(query)
+                        let query = sources::unparenthesized(*args.get(usize::from(context))?);
+                        let range = query.byte_range();
+                        (formatted.is_match(&search[range.clone()])
+                            || concatenated_sql(query, text, package_consts, true))
+                        .then_some(range)
                     }
                     Scope::PythonSql(sql) => {
                         let call = call?;
                         let args = call.child_by_field_name("arguments")?;
                         let query = sources::children(args).first().copied()?;
-                        (query.kind() == "string"
-                            && sql.is_match(&text[query.byte_range()])
+                        let range = query.byte_range();
+                        let interpolation = query.kind() == "string"
+                            && sql.is_match(&text[range.clone()])
                             && sources::children(query)
                                 .iter()
-                                .any(|child| child.kind() == "interpolation"))
-                        .then(|| query.byte_range())
+                                .any(|child| child.kind() == "interpolation");
+                        let format = query.kind() == "call"
+                            && query
+                                .child_by_field_name("function")
+                                .filter(|func| func.kind() == "attribute")
+                                .is_some_and(|func| {
+                                    func.child_by_field_name("attribute")
+                                        .is_some_and(|name| &text[name.byte_range()] == "format")
+                                        && func
+                                            .child_by_field_name("object")
+                                            .is_some_and(|obj| sql_literal(obj, text, "py"))
+                                });
+                        (interpolation || format || concatenated_sql(query, text, None, false))
+                            .then_some(range)
                     }
                     Scope::YamlLoader(allowed) => {
                         let opening = hit.end() - 1;
@@ -209,6 +239,66 @@ impl Rule {
     }
 }
 
+fn sql_literal(node: tree_sitter::Node<'_>, text: &str, lang: &str) -> bool {
+    static SQL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:SELECT|INSERT|UPDATE|DELETE|WITH)\b").unwrap()
+    });
+    let node = sources::unparenthesized(node);
+    let literal = match lang {
+        "go" => matches!(
+            node.kind(),
+            "interpreted_string_literal" | "raw_string_literal"
+        ),
+        _ => node.kind() == "string",
+    };
+    literal && SQL.is_match(text[node.byte_range()].trim_start_matches(['\'', '"', '`']))
+}
+
+fn concatenated_sql(
+    node: tree_sitter::Node<'_>,
+    text: &str,
+    package_consts: Option<&BTreeSet<String>>,
+    go: bool,
+) -> bool {
+    let kind = if go {
+        "binary_expression"
+    } else {
+        "binary_operator"
+    };
+    let mut pending = vec![node];
+    let mut sql = false;
+    let mut dynamic = false;
+    while let Some(node) = pending.pop() {
+        let node = sources::unparenthesized(node);
+        let mut cursor = node.walk();
+        let concat = node.kind() == kind
+            && node
+                .children(&mut cursor)
+                .any(|child| child.kind() == "+" || !go && child.kind() == "%");
+        if concat {
+            pending.extend(sources::children(node));
+        } else {
+            sql |= sql_literal(node, text, if go { "go" } else { "py" });
+            let literal = matches!(
+                node.kind(),
+                "interpreted_string_literal"
+                    | "raw_string_literal"
+                    | "string"
+                    | "int_literal"
+                    | "rune_literal"
+            );
+            let constant = go && node.kind() == "identifier" && {
+                let name = &text[node.byte_range()];
+                crate::gobindings::binding_is_const(node, name, text).unwrap_or_else(|| {
+                    package_consts.is_some_and(|constants| constants.contains(name))
+                })
+            };
+            dynamic |= !(literal || constant);
+        }
+    }
+    sql && dynamic
+}
+
 fn go_context(call: tree_sitter::Node<'_>, argument: tree_sitter::Node<'_>, text: &str) -> bool {
     static TYPE: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"^context\s*\.\s*Context$").unwrap());
@@ -229,7 +319,7 @@ fn go_context(call: tree_sitter::Node<'_>, argument: tree_sitter::Node<'_>, text
 }
 
 fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
-    use Scope::{Argument, Code, GoSql, JsTls, PythonSql, Raw, YamlLoader};
+    use Scope::{Argument, Code, GoSql, JsTls, PythonSql, YamlLoader};
     let mut rules = Vec::new();
     let mut add = |name, reason, pattern, scope| {
         rules.push(Rule {
@@ -239,18 +329,10 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
             scope,
         })
     };
-    if cfg.forbid_secrets {
-        add(
-            "hardcoded-secret",
-            "load credentials from a secret store",
-            secret_pattern().as_str(),
-            Raw,
-        );
-    }
     if cfg.forbid_insecure_tls {
         let pattern = match lang {
             "go" => Some(r"\bInsecureSkipVerify\s*:\s*true\b"),
-            "rs" => Some(r"\bdanger_accept_invalid_certs\s*\(\s*true\s*\)"),
+            "rs" => Some(r"\bdanger_accept_invalid_(?:certs|hostnames)\s*\(\s*true\s*\)"),
             _ => None,
         };
         if let Some(pattern) = pattern {
@@ -322,7 +404,7 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
                 r"\.\s*execute\s*\(",
                 PythonSql(
                     Regex::new(
-                        r#"(?i)^(?:fr?|rf)(?:'{1,3}|"{1,3})\s*(?:SELECT|INSERT|UPDATE|DELETE)\b"#,
+                        r#"(?i)^(?:fr?|rf)(?:'{1,3}|"{1,3})\s*(?:SELECT|INSERT|UPDATE|DELETE|WITH)\b"#,
                     )
                     .unwrap(),
                 ),
@@ -331,6 +413,75 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
         }
     }
     rules
+}
+
+fn secret_config(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    if matches!(
+        name,
+        "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "Cargo.lock"
+            | "go.sum"
+            | "yarn.lock"
+            | "bun.lock"
+            | "uv.lock"
+            | "poetry.lock"
+            | "deno.lock"
+            | "composer.lock"
+    ) {
+        return false;
+    }
+    name.starts_with(".env")
+        || name.starts_with("Dockerfile")
+        || matches!(extension(name), "yaml" | "yml" | "json" | "toml" | "sh")
+}
+
+fn go_package<'a>(root: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str> {
+    let package = sources::children(root)
+        .into_iter()
+        .find(|node| node.kind() == "package_clause")?;
+    let name = *sources::children(package).first()?;
+    Some(&text[name.byte_range()])
+}
+
+fn go_package_constants(root: &Path, files: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut constants = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .is_err()
+    {
+        return constants;
+    }
+    for file in files {
+        let Ok(text) = fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        let Some(tree) = parser.parse(&text, None) else {
+            continue;
+        };
+        let Some(package) = go_package(tree.root_node(), &text) else {
+            continue;
+        };
+        let names = constants.entry(package.to_owned()).or_default();
+        for decl in sources::children(tree.root_node())
+            .into_iter()
+            .filter(|node| node.kind() == "const_declaration")
+        {
+            for spec in sources::children(decl)
+                .into_iter()
+                .filter(|node| node.kind() == "const_spec")
+            {
+                names.extend(
+                    spec.children_by_field_name("name", &mut spec.walk())
+                        .map(|name| text[name.byte_range()].to_owned()),
+                );
+            }
+        }
+    }
+    constants
 }
 
 pub fn check(
@@ -342,34 +493,96 @@ pub fn check(
     let allowed = build_globset(&cfg.allow_files)?;
     let rule_sets = ["go", "js", "py", "rs"].map(|lang| rules(cfg, lang));
     let mut violations = Vec::new();
-    for file in sources::files(root, &codemap.include_dirs) {
-        let rules = match extension(&file) {
+    let code = sources::files(root, &codemap.include_dirs);
+    let mut go_files = BTreeMap::<_, Vec<_>>::new();
+    if cfg.forbid_sql_concat {
+        for file in code
+            .iter()
+            .filter(|file| extension(file) == "go" && !crate::impact::is_test_path(file))
+        {
+            go_files
+                .entry(crate::deps::module_dir(file))
+                .or_default()
+                .push(file.as_str());
+        }
+    }
+    let mut go_constants = BTreeMap::new();
+    let mut files = code.clone();
+    if cfg.forbid_secrets {
+        files.extend(
+            sources::files(root, &[".".into()])
+                .into_iter()
+                .filter(|file| secret_config(file)),
+        );
+    }
+    for file in files {
+        if allowed.is_match(&file) || changes.is_some_and(|changes| !changes.files.contains(&file))
+        {
+            continue;
+        }
+        let rules: &[_] = match extension(&file) {
             "go" => &rule_sets[0],
             "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => &rule_sets[1],
             "py" => &rule_sets[2],
             "rs" => &rule_sets[3],
-            _ => continue,
+            _ => &[],
         };
-        if rules.is_empty()
-            || crate::testhygiene::is_test(&file)
-            || allowed.is_match(&file)
-            || crate::impact::is_test_path(&file)
-            || codemap
+        let scan_code = code.contains(&file)
+            && matches!(
+                extension(&file),
+                "go" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "rs"
+            )
+            && !crate::impact::is_test_path(&file)
+            && !codemap
                 .exclude_patterns
                 .iter()
-                .any(|pattern| file.contains(pattern))
-            || changes.is_some_and(|changes| !changes.files.contains(&file))
-        {
+                .any(|pattern| file.contains(pattern));
+        let scan_secrets = cfg.forbid_secrets && (scan_code || secret_config(&file));
+        if !scan_secrets && (!scan_code || rules.is_empty()) {
             continue;
         }
-        let text =
-            fs::read_to_string(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
-        let Some(source) = Source::parse(&file, &text) else {
+        let bytes = fs::read(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
+        if bytes.contains(&0) {
+            continue;
+        }
+        let source = if scan_code {
+            Source::parse(&file, text)
+        } else {
+            None
+        };
+        if scan_secrets {
+            let starts = sources::line_starts(text);
+            for range in secret_ranges(text) {
+                if source.as_ref().is_some_and(|source| {
+                    source.escaped(text, range.clone(), &["sec-ok", "arch-ok"])
+                }) {
+                    continue;
+                }
+                violations.push(ArchViolation {
+                    rule: "hardcoded-secret".into(),
+                    file: file.clone(),
+                    line: starts.partition_point(|start| *start <= range.start),
+                    detail: "hardcoded secret detected".into(),
+                    reason: "load credentials from a secret store".into(),
+                });
+            }
+        }
+        let Some(source) = source else { continue };
+        let package_consts = if cfg.forbid_sql_concat && extension(&file) == "go" {
+            let dir = crate::deps::module_dir(&file);
+            let packages = go_constants
+                .entry(dir.to_owned())
+                .or_insert_with(|| go_package_constants(root, &go_files[dir]));
+            go_package(source.tree.root_node(), text).and_then(|package| packages.get(package))
+        } else {
+            None
+        };
         for rule in rules {
-            for hit in rule.hits(&text, &source) {
-                if source.escaped_at(&text, hit.position, hit.expression, &["sec-ok", "arch-ok"]) {
+            for hit in rule.hits(text, &source, package_consts) {
+                if source.escaped_at(text, hit.position, hit.expression, &["sec-ok", "arch-ok"]) {
                     continue;
                 }
                 violations.push(ArchViolation {
@@ -391,14 +604,15 @@ mod tests {
 
     #[test]
     fn recognizes_secret_shapes_in_literals_without_emitting_values() {
-        let config = toml::from_str("").unwrap();
-        let credential_rule = rules(&config, "go")
-            .into_iter()
-            .find(|rule| rule.name == "hardcoded-secret")
-            .unwrap();
         for token in [
             format!("ghp_{}", "z".repeat(20)),
             format!("gho_{}", "z".repeat(20)),
+            format!("ghs_{}", "z".repeat(20)),
+            format!("ghr_{}", "z".repeat(20)),
+            format!("ghu_{}", "z".repeat(20)),
+            format!("sk-proj-{}", "_z-".repeat(9)),
+            format!("sk-svcacct-{}", "_z-".repeat(9)),
+            format!("sk-ant-{}", "_z-".repeat(9)),
             format!("github_pat_{}", "_z".repeat(10)),
             format!("glpat-{}", "-z".repeat(8)),
             format!("AKIA{}", "0".repeat(16)),
@@ -407,12 +621,11 @@ mod tests {
             format!("xoxb-{}", "1z".repeat(5)),
         ] {
             let code = format!("package p\nconst sample = {token:?}\n");
-            let source = Source::parse("src/main.go", &code).unwrap();
-            assert_eq!(credential_rule.hits(&code, &source).len(), 1);
+            assert_eq!(secret_ranges(&code).len(), 1);
+            assert!(!redact(&code).contains(&token));
         }
         let placeholders = "package p\nconst demo = \"glpat-example sk-replace AKIA0000\"";
-        let source = Source::parse("src/main.go", placeholders).unwrap();
-        assert!(credential_rule.hits(placeholders, &source).is_empty());
+        assert!(secret_ranges(placeholders).is_empty());
     }
 
     #[test]
@@ -505,7 +718,7 @@ db.execute("DELETE FROM fixed WHERE id = %s", (key,))
             let found: Vec<_> = rules(&config, lang)
                 .into_iter()
                 .flat_map(|rule| {
-                    rule.hits(code, &source)
+                    rule.hits(code, &source, None)
                         .iter()
                         .map(|_| rule.name)
                         .collect::<Vec<_>>()

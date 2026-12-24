@@ -34,12 +34,13 @@ enum Direction {
     Unknown,
     Response,
     Request,
+    Both,
 }
 
 impl Direction {
     fn required_marker(self) -> &'static str {
         match self {
-            Self::Request => "[BREAKING]",
+            Self::Request | Self::Both => "[BREAKING]",
             Self::Response => "[response]",
             Self::Unknown => "[usage unknown]",
         }
@@ -88,25 +89,44 @@ pub fn openapi_diff(old: &Value, new: &Value) -> Vec<String> {
     }
     for (method, path) in before.intersection(&after) {
         let key = method.to_ascii_lowercase();
-        let old_op = &resolve_local(old, &old["paths"][path])[&key];
-        let new_op = &resolve_local(new, &new["paths"][path])[&key];
+        let old_item = resolve_local(old, &old["paths"][path]);
+        let new_item = resolve_local(new, &new["paths"][path]);
+        let old_op = resolve_local(old, &old_item[&key]);
+        let new_op = resolve_local(new, &new_item[&key]);
         let name = format!("{method} {path}");
+        diff.compare_parameters(
+            &name,
+            parameters(old, old_item, old_op),
+            parameters(new, new_item, new_op),
+        );
+        let old_body = resolve_local(old, &old_op["requestBody"]);
+        let new_body = resolve_local(new, &new_op["requestBody"]);
+        if !required(old_body) && required(new_body) {
+            diff.emit(format!("+ required {name} request body [BREAKING]"));
+        }
         diff.compare_payloads(
             &format!("{name} request"),
-            &old_op["requestBody"],
-            &new_op["requestBody"],
+            old_body,
+            new_body,
             Direction::Request,
         );
         let old_responses = &old_op["responses"];
         let new_responses = &new_op["responses"];
-        for status in keys(old_responses).intersection(&keys(new_responses)) {
-            if !status.starts_with("x-") {
-                diff.compare_payloads(
-                    &format!("{name} response {status}"),
-                    &old_responses[status],
-                    &new_responses[status],
-                    Direction::Response,
-                );
+        for status in keys(old_responses)
+            .union(&keys(new_responses))
+            .filter(|status| !status.starts_with("x-"))
+        {
+            let response = format!("{name} response {status}");
+            match (old_responses.get(*status), new_responses.get(*status)) {
+                (Some(a), Some(b)) => {
+                    let a = resolve_local(old, a);
+                    let b = resolve_local(new, b);
+                    diff.compare_payloads(&response, a, b, Direction::Response);
+                    diff.compare_headers(&response, &a["headers"], &b["headers"]);
+                }
+                (Some(_), None) => diff.emit(format!("- {response} [BREAKING]")),
+                (None, Some(_)) => diff.emit(format!("+ {response}")),
+                (None, None) => {}
             }
         }
     }
@@ -115,6 +135,29 @@ pub fn openapi_diff(old: &Value, new: &Value) -> Vec<String> {
         diff.changes.push(TRUNCATED.into());
     }
     diff.changes
+}
+
+fn required(item: &Value) -> bool {
+    item["required"].as_bool().unwrap_or(false)
+}
+
+fn parameters<'a>(
+    doc: &'a Value,
+    path: &'a Value,
+    operation: &'a Value,
+) -> BTreeMap<(&'a str, &'a str), &'a Value> {
+    [&path["parameters"], &operation["parameters"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .map(|parameter| resolve_local(doc, parameter))
+        .filter_map(|parameter| {
+            Some((
+                (parameter["in"].as_str()?, parameter["name"].as_str()?),
+                parameter,
+            ))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -159,7 +202,11 @@ fn collect_usage(doc: &Value, output: &mut BTreeMap<String, Direction>) {
                         let usage = output
                             .entry(name.replace("~1", "/").replace("~0", "~"))
                             .or_default();
-                        *usage = (*usage).max(direction);
+                        *usage = match (*usage, direction) {
+                            (Direction::Unknown, direction) => direction,
+                            (previous, direction) if previous == direction => previous,
+                            _ => Direction::Both,
+                        };
                     }
                     if let Some(target) = local_ref(doc, node) {
                         pending.push((target, Object));
@@ -230,6 +277,68 @@ impl<'a> SchemaDiff<'a> {
         }
     }
 
+    fn compare_parameters(
+        &mut self,
+        name: &str,
+        old: BTreeMap<(&str, &str), &'a Value>,
+        new: BTreeMap<(&str, &str), &'a Value>,
+    ) {
+        for &(location, parameter) in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+            let label = format!("{name} {location} parameter {parameter}");
+            match (
+                old.get(&(location, parameter)),
+                new.get(&(location, parameter)),
+            ) {
+                (Some(a), Some(b)) => {
+                    if !required(a) && required(b) {
+                        self.emit(format!("+ required {label} [BREAKING]"));
+                    }
+                    self.compare(&label, &a["schema"], &b["schema"], Direction::Request, 0);
+                    self.compare_payloads(&label, a, b, Direction::Request);
+                }
+                (Some(_), None) => self.emit(format!("- {label} [BREAKING]")),
+                (None, Some(b)) if required(b) => {
+                    self.emit(format!("+ required {label} [BREAKING]"))
+                }
+                (None, Some(_)) => self.emit(format!("+ {label}")),
+                (None, None) => {}
+            }
+        }
+    }
+
+    fn compare_headers(&mut self, response: &str, old: &'a Value, new: &'a Value) {
+        let header_map = |headers: &'a Value| -> BTreeMap<String, &'a Value> {
+            headers
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, value)| (name.to_ascii_lowercase(), value))
+                .collect()
+        };
+        let old = header_map(old);
+        let new = header_map(new);
+        for (name, header) in old {
+            let label = format!("{response} header {name}");
+            let Some(replacement) = new.get(&name) else {
+                self.emit(format!("- {label} [BREAKING]"));
+                continue;
+            };
+            let header = resolve_local(self.old_doc, header);
+            let replacement = resolve_local(self.new_doc, replacement);
+            if required(header) && !required(replacement) {
+                self.emit(format!("- required {label} [BREAKING]"));
+            }
+            self.compare(
+                &label,
+                &header["schema"],
+                &replacement["schema"],
+                Direction::Response,
+                0,
+            );
+            self.compare_payloads(&label, header, replacement, Direction::Response);
+        }
+    }
+
     fn compare_payloads(
         &mut self,
         name: &str,
@@ -239,7 +348,15 @@ impl<'a> SchemaDiff<'a> {
     ) {
         let old_content = &resolve_local(self.old_doc, old)["content"];
         let new_content = &resolve_local(self.new_doc, new)["content"];
-        for media in keys(old_content).intersection(&keys(new_content)) {
+        let previous = keys(old_content);
+        let current = keys(new_content);
+        for media in previous.difference(&current) {
+            self.emit(format!("- {name} {media} [BREAKING]"));
+        }
+        for media in current.difference(&previous) {
+            self.emit(format!("+ {name} {media}"));
+        }
+        for media in previous.intersection(&current) {
             let old_schema = &old_content[media]["schema"];
             let new_schema = &new_content[media]["schema"];
             if old_schema.is_object()
@@ -290,6 +407,30 @@ impl<'a> SchemaDiff<'a> {
             return;
         }
 
+        if old["type"] != new["type"] {
+            self.emit(format!(
+                "~ type {name}: {} -> {} [BREAKING]",
+                old["type"], new["type"]
+            ));
+        }
+        let was_nullable = old["nullable"].as_bool().unwrap_or(false);
+        let is_nullable = new["nullable"].as_bool().unwrap_or(false);
+        let breaks_nullability = if was_nullable {
+            !is_nullable && matches!(direction, Direction::Request | Direction::Both)
+        } else {
+            is_nullable && matches!(direction, Direction::Response | Direction::Both)
+        };
+        if was_nullable != is_nullable {
+            let marker = if breaks_nullability {
+                " [BREAKING]"
+            } else {
+                ""
+            };
+            self.emit(format!(
+                "~ nullable {name}: {was_nullable} -> {is_nullable}{marker}"
+            ));
+        }
+
         let old_props = &old["properties"];
         let new_props = &new["properties"];
         let before = keys(old_props);
@@ -307,6 +448,11 @@ impl<'a> SchemaDiff<'a> {
                 "+ required {name}.{prop} {}",
                 direction.required_marker()
             ));
+        }
+        if matches!(direction, Direction::Response | Direction::Both) {
+            for prop in old_required.difference(&new_required) {
+                self.emit(format!("- required {name}.{prop} [BREAKING]"));
+            }
         }
         if let Some(enumeration) = new["enum"].as_array() {
             if old["enum"]

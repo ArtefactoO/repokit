@@ -1,12 +1,10 @@
 use crate::archlint::build_globset;
 use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::indexer::{language_for_ext, RepoIndex};
-use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use tree_sitter::Parser;
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 pub struct FileImport {
@@ -168,57 +166,23 @@ impl DepGraph {
     }
 }
 
-const HARD_SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".cache",
-    "__pycache__",
-    ".venv",
-    "vendor",
-];
-
 pub fn build_dep_graph(
     root: &Path,
     cfg: &CodemapConfig,
     index: &RepoIndex,
 ) -> Result<DepGraph, String> {
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
-    let files = cfg.include_dirs.iter().flat_map(|dir| {
-        let ignore = std::sync::Arc::clone(&ignore);
-        WalkDir::new(root.join(dir))
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(move |entry| {
-                let name = entry.file_name().to_string_lossy();
-                !(entry.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
-                    && !ignore.is_ignored_path(root, entry.path())
-            })
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_file())
-            .filter_map(|entry| {
-                entry
-                    .path()
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().replace('\\', "/"))
-            })
-    });
+    let files = crate::sources::files(root, &cfg.include_dirs);
     let known = index.modules.keys().cloned().collect();
-    let module = fs::read_to_string(root.join("go.mod")).ok();
     graph_from_files(
         root,
-        files.filter(|file| {
-            matches!(
-                crate::sources::extension(file),
-                "go" | "ts" | "tsx" | "mts" | "py" | "rs"
-            ) && !excluded(file, cfg)
-        }),
+        files
+            .into_iter()
+            .filter(|file| {
+                crate::indexer::language_for_ext(crate::sources::extension(file)).is_some()
+                    && !excluded(file, cfg)
+            })
+            .collect(),
         &known,
-        module.as_deref().and_then(go_module),
         |path| fs::read_to_string(root.join(path)).ok(),
     )
 }
@@ -248,59 +212,70 @@ pub fn affected_graph(
         .iter()
         .map(|file| module_dir(file).to_owned())
         .collect();
-    let module = read("go.mod");
     graph_from_files(
         root,
         files
             .iter()
             .filter(|file| crate::impact::is_test_path(file) || !excluded(file, cfg))
-            .cloned(),
+            .cloned()
+            .collect(),
         &known,
-        module.as_deref().and_then(go_module),
         read,
     )
 }
 
 fn graph_from_files(
     root: &Path,
-    files: impl IntoIterator<Item = String>,
+    files: BTreeSet<String>,
     known_modules: &BTreeSet<String>,
-    go_module: Option<&str>,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
-    let py_from_re =
-        Regex::new(r"^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b").map_err(|e| e.to_string())?;
-    let rs_use_re =
-        Regex::new(r"^\s*(?:pub\s+)?use\s+crate::([a-zA-Z0-9_:]+)").map_err(|e| e.to_string())?;
-
+    let mut go_manifests = BTreeMap::new();
     let mut graph = DepGraph::default();
 
-    for rel in files {
-        let ext = crate::sources::extension(&rel);
-        let from_mod = module_dir(&rel).to_owned();
-        let Some(src) = read(&rel) else {
+    for rel in &files {
+        let ext = crate::sources::extension(rel);
+        let from_mod = module_dir(rel).to_owned();
+        let Some(src) = read(rel) else {
             if matches!(ext, "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs") {
                 graph.incomplete_ts_modules.insert(from_mod);
             }
             continue;
         };
-        let targets: Vec<(usize, String)> = match ext {
-            "go" => extract_go_imports(&src, go_module)?,
+        let mut targets: Vec<(usize, String)> = match ext {
+            "go" => {
+                let module = Path::new(&from_mod).ancestors().find_map(|dir| {
+                    let path = dir.join("go.mod").to_string_lossy().into_owned();
+                    let path = crate::gitdiff::repo_path(&path);
+                    let prefix = go_manifests.entry(path.to_owned()).or_insert_with(|| {
+                        read(path).map(|manifest| go_module(&manifest).map(str::to_owned))
+                    });
+                    prefix.as_ref().map(|prefix| (dir, prefix.clone()))
+                });
+                match module {
+                    Some((dir, Some(prefix))) => extract_go_imports(&src, dir, &prefix)?,
+                    _ => Vec::new(),
+                }
+            }
             "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => {
                 let (targets, incomplete) =
-                    extract_ts_imports(root, &root.join(&rel), &src, ext, known_modules)?;
+                    extract_ts_imports(root, &root.join(rel), &src, ext, known_modules)?;
                 if incomplete {
                     graph.incomplete_ts_modules.insert(from_mod.clone());
                 }
                 targets
             }
-            "py" => extract_py_imports(&src, &py_from_re, known_modules),
-            "rs" => extract_rs_imports(&from_mod, &src, &rs_use_re, known_modules),
+            "py" => extract_py_imports(rel, &src, &files, known_modules),
+            "rs" => extract_rs_imports(rel, &src, &files, known_modules),
             _ => Vec::new(),
         };
 
+        targets.sort_unstable();
+        targets.dedup();
         for (line, target_mod) in targets {
-            if target_mod == from_mod || !known_modules.contains(&target_mod) {
+            // Flat Rust modules share a directory but still have distinct file imports.
+            let flat = ext == "rs" && target_mod.ends_with(".rs") && files.contains(&target_mod);
+            if !flat && (target_mod == from_mod || !known_modules.contains(&target_mod)) {
                 continue;
             }
             graph.file_imports.push(FileImport {
@@ -309,6 +284,14 @@ fn graph_from_files(
                 target_module: target_mod.clone(),
                 line,
             });
+            let target_mod = if flat {
+                module_dir(&target_mod).to_owned()
+            } else {
+                target_mod
+            };
+            if target_mod == from_mod {
+                continue;
+            }
             graph
                 .module_deps
                 .entry(from_mod.clone())
@@ -337,10 +320,11 @@ fn go_module(raw: &str) -> Option<&str> {
     })
 }
 
-fn extract_go_imports(src: &str, go_module: Option<&str>) -> Result<Vec<(usize, String)>, String> {
-    let Some(module_prefix) = go_module else {
-        return Ok(Vec::new());
-    };
+fn extract_go_imports(
+    src: &str,
+    dir: &Path,
+    module_prefix: &str,
+) -> Result<Vec<(usize, String)>, String> {
     let prefix_slash = format!("{module_prefix}/");
     let mut parser = Parser::new();
     parser
@@ -358,12 +342,14 @@ fn extract_go_imports(src: &str, go_module: Option<&str>) -> Result<Vec<(usize, 
                 if let Ok(raw) = path.utf8_text(src.as_bytes()) {
                     let import = raw.trim().trim_matches(['"', '`']);
                     let module = if import == module_prefix {
-                        Some(".")
+                        Some("")
                     } else {
                         import.strip_prefix(&prefix_slash)
                     };
                     if let Some(module) = module {
-                        out.push((path.start_position().row + 1, module.to_owned()));
+                        let target = dir.join(module);
+                        let target = crate::gitdiff::normalized_path(&target.to_string_lossy());
+                        out.push((path.start_position().row + 1, target));
                     }
                 }
             }
@@ -477,20 +463,78 @@ fn extract_ts_imports(
 }
 
 fn extract_py_imports(
+    file: &str,
     src: &str,
-    py_re: &Regex,
+    files: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
 ) -> Vec<(usize, String)> {
+    use crate::sources::{descendants, Source};
+
+    let Some(source) = Source::parse(file, src) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for (idx, line) in src.lines().enumerate() {
-        if let Some(cap) = py_re.captures(line) {
-            let dotted = cap[1].trim_start_matches('.');
-            let as_path = dotted.replace('.', "/");
-            for m in known_modules {
-                if m == &as_path || m.ends_with(&format!("/{as_path}")) {
-                    out.push((idx + 1, m.clone()));
-                    break;
-                }
+    for node in descendants(source.tree.root_node()) {
+        let imports: Vec<_> = match node.kind() {
+            "import_from_statement" => node
+                .child_by_field_name("module_name")
+                .into_iter()
+                .collect(),
+            "import_statement" => node
+                .children_by_field_name("name", &mut node.walk())
+                .collect(),
+            _ => continue,
+        };
+        for import in imports {
+            let import = import.child_by_field_name("name").unwrap_or(import);
+            let name = &source.uncommented[import.byte_range()];
+            let dotted = name.trim_start_matches('.');
+            let path = dotted.replace('.', "/");
+            let level = name.len() - dotted.len();
+            let matches = |candidate: &str| {
+                known_modules.contains(candidate) || files.contains(&format!("{candidate}.py"))
+            };
+            let target = if level > 0 {
+                Path::new(module_dir(file))
+                    .ancestors()
+                    .nth(level - 1)
+                    .and_then(|base| {
+                        let candidate = base.join(&path);
+                        let candidate =
+                            crate::gitdiff::normalized_path(&candidate.to_string_lossy());
+                        matches(&candidate).then_some(candidate)
+                    })
+            } else {
+                // Prefer the nearest ancestor import root, then an unambiguous repository suffix.
+                let local = Path::new(module_dir(file)).ancestors().find_map(|base| {
+                    let candidate = base.join(&path).to_string_lossy().into_owned();
+                    let candidate = crate::gitdiff::normalized_path(&candidate);
+                    matches(&candidate).then_some(candidate)
+                });
+                local.or_else(|| {
+                    let suffix = format!("/{path}");
+                    let py_suffix = format!("{suffix}.py");
+                    let mut matches: BTreeSet<_> = known_modules
+                        .iter()
+                        .filter(|dir| dir.ends_with(&suffix))
+                        .cloned()
+                        .collect();
+                    matches.extend(
+                        files
+                            .iter()
+                            .filter(|file| file.ends_with(&py_suffix))
+                            .map(|file| file.trim_end_matches(".py").to_owned()),
+                    );
+                    (matches.len() == 1).then(|| matches.pop_first().unwrap())
+                })
+            };
+            if let Some(target) = target {
+                let target = if known_modules.contains(&target) {
+                    target
+                } else {
+                    module_dir(&target).to_owned()
+                };
+                out.push((import.start_position().row + 1, target));
             }
         }
     }
@@ -498,22 +542,108 @@ fn extract_py_imports(
 }
 
 fn extract_rs_imports(
-    from_mod: &str,
+    file: &str,
     src: &str,
-    rs_re: &Regex,
+    files: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
 ) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
-    let base_src = from_mod.split("/src").next().map(|p| format!("{p}/src"));
-    let Some(base) = base_src else {
-        return out;
+    use crate::sources::{children, descendants, Source};
+
+    let from = Path::new(module_dir(file));
+    let Some(base) = from
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "src"))
+    else {
+        return Vec::new();
     };
-    for (idx, line) in src.lines().enumerate() {
-        if let Some(cap) = rs_re.captures(line) {
-            let first = cap[1].split("::").next().unwrap_or("");
-            let candidate = format!("{base}/{first}");
-            if known_modules.contains(&candidate) {
-                out.push((idx + 1, candidate));
+    let Some(source) = Source::parse(file, src) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for node in descendants(source.tree.root_node()).filter(|node| node.kind() == "use_declaration")
+    {
+        let Some(arg) = node.child_by_field_name("argument") else {
+            continue;
+        };
+        let mut pending = vec![(arg, String::new())];
+        while let Some((arg, prefix)) = pending.pop() {
+            let raw = |node: tree_sitter::Node<'_>| {
+                source.uncommented[node.byte_range()]
+                    .split_whitespace()
+                    .collect::<String>()
+            };
+            let path = match arg.kind() {
+                "scoped_use_list" => {
+                    let path = arg.child_by_field_name("path").map(raw).unwrap_or_default();
+                    if let Some(list) = arg.child_by_field_name("list") {
+                        pending.extend(
+                            children(list)
+                                .into_iter()
+                                .map(|item| (item, format!("{prefix}{path}::"))),
+                        );
+                    }
+                    continue;
+                }
+                "use_list" => {
+                    pending.extend(children(arg).into_iter().map(|item| (item, prefix.clone())));
+                    continue;
+                }
+                "use_as_clause" => arg.child_by_field_name("path").map(raw).unwrap_or_default(),
+                _ => raw(arg),
+            };
+            let path = format!("{prefix}{path}");
+            let mut parts = path.split("::");
+            let name = Path::new(file)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("");
+            let mut current = if matches!(name, "lib" | "main" | "mod") {
+                from.to_owned()
+            } else {
+                from.join(name)
+            };
+            for parent in std::iter::successors(node.parent(), |node| node.parent())
+                .filter(|node| node.kind() == "mod_item")
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+            {
+                if let Some(name) = parent.child_by_field_name("name") {
+                    current.push(raw(name));
+                }
+            }
+            let mut candidate = match parts.next() {
+                Some("crate") => base.to_path_buf(),
+                Some("self") => current,
+                Some("super") if current != base => {
+                    current.pop();
+                    current
+                }
+                _ => continue,
+            };
+            for part in parts {
+                match part {
+                    "super" if candidate != base => {
+                        candidate.pop();
+                    }
+                    "self" | "*" => {}
+                    "super" | "" => break,
+                    _ => candidate.push(part),
+                }
+            }
+            while candidate != base && candidate.starts_with(base) {
+                let module = candidate.to_string_lossy();
+                if known_modules.contains(module.as_ref()) {
+                    out.push((arg.start_position().row + 1, module.into_owned()));
+                    break;
+                }
+                // Rust's foo.rs and foo/mod.rs both declare foo.
+                let flat = format!("{module}.rs");
+                if flat != file && files.contains(&flat) {
+                    out.push((arg.start_position().row + 1, flat));
+                    break;
+                }
+                candidate.pop();
             }
         }
     }

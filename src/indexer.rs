@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SymbolKind {
@@ -72,19 +71,6 @@ pub struct RepoIndex {
     pub symbol_names: BTreeSet<String>,
 }
 
-const HARD_SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".cache",
-    "__pycache__",
-    ".venv",
-    "vendor",
-];
-
 pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
     build(root, cfg, false)
 }
@@ -102,15 +88,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
         if !base.exists() {
             continue;
         }
-        for entry in WalkDir::new(&base)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(|e| {
-                let name = e.file_name().to_string_lossy();
-                !(e.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
-                    && !ignore.is_ignored_path(root, e.path())
-            })
-        {
+        for entry in crate::sources::walk(root, &base, &ignore) {
             let entry = match entry {
                 Ok(e) => e,
                 Err(_) => continue,
@@ -328,6 +306,8 @@ fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
 }
 
 fn first_sentence(raw: &str) -> Option<String> {
+    let redacted = crate::seclint::redact(raw);
+    let raw = redacted.as_ref();
     let cleaned = raw
         .lines()
         .map(|l| {

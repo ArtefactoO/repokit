@@ -5,7 +5,6 @@ use crate::sql::{self, column_action, has_top_level, identifier, skip, starts, t
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 pub fn check(
     root: &Path,
@@ -27,11 +26,7 @@ pub fn check(
         ));
     }
     let ignore = crate::gitignore::GitIgnore::for_root(root);
-    for entry in WalkDir::new(base)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| !ignore.is_ignored_path(root, e.path()))
-    {
+    for entry in crate::sources::walk(root, base, &ignore) {
         let entry = entry.map_err(|e| format!("cannot scan migrations: {e}"))?;
         if !entry.file_type().is_file() {
             continue;
@@ -40,10 +35,11 @@ pub fn check(
             .path()
             .strip_prefix(root)
             .map_err(|e| e.to_string())?
-            .to_string_lossy();
+            .to_string_lossy()
+            .replace('\\', "/");
         if !sql::is_sql(entry.path())
-            || allow.is_match(file.as_ref())
-            || changes.is_some_and(|c| !c.files.contains(file.as_ref()))
+            || allow.is_match(&file)
+            || changes.is_some_and(|c| !c.files.contains(&file))
         {
             continue;
         }

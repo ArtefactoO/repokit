@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub project: ProjectConfig,
     #[serde(default)]
@@ -21,6 +22,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub name: String,
     #[serde(default)]
@@ -28,6 +30,7 @@ pub struct ProjectConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodemapConfig {
     #[serde(default = "default_output")]
     pub output: String,
@@ -87,6 +90,7 @@ impl Default for CodemapConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrontendConfig {
     #[serde(default)]
     pub routes_file: Option<String>,
@@ -99,12 +103,14 @@ pub struct FrontendConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DomainDoc {
     pub path: String,
     pub role: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocLintConfig {
     #[serde(default)]
     pub include: Vec<String>,
@@ -137,6 +143,7 @@ impl Default for DocLintConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchLintConfig {
     #[serde(default)]
     pub rules: Vec<ArchRule>,
@@ -169,6 +176,7 @@ pub struct ArchLintConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SqlSafetyConfig {
     #[serde(default)]
     pub migrations_dir: Option<String>,
@@ -189,6 +197,7 @@ pub struct SqlSafetyConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvSyncConfig {
     #[serde(default)]
     pub env_file: Option<String>,
@@ -199,6 +208,7 @@ pub struct EnvSyncConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DuplicateLintConfig {
     #[serde(default = "default_dup_min_lines")]
     pub min_lines: usize,
@@ -230,6 +240,7 @@ fn default_dup_min_lines() -> usize {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommentLintConfig {
     #[serde(default)]
     pub max_block_lines: Option<usize>,
@@ -250,6 +261,7 @@ pub struct CommentLintConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FileSizeConfig {
     pub max_lines: usize,
     #[serde(default = "default_true")]
@@ -261,6 +273,7 @@ pub struct FileSizeConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArchRule {
     pub name: String,
     pub from: Vec<String>,
@@ -275,6 +288,7 @@ pub struct ArchRule {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImpactConfig {
     #[serde(default)]
     pub doc_owners: Vec<DocOwner>,
@@ -283,18 +297,21 @@ pub struct ImpactConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DocOwner {
     pub paths: Vec<String>,
     pub docs: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DoctorConfig {
     #[serde(default)]
     pub tools: Vec<ToolCheck>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCheck {
     pub name: String,
     #[serde(default)]
@@ -319,8 +336,9 @@ pub(crate) fn default_true() -> bool {
 
 pub fn find_repo_root(explicit_config: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     if let Some(cfg) = explicit_config {
-        let abs = fs::canonicalize(cfg)
+        let abs = std::path::absolute(cfg)
             .map_err(|e| format!("cannot open config {}: {e}", cfg.display()))?;
+        fs::metadata(&abs).map_err(|e| format!("cannot open config {}: {e}", cfg.display()))?;
         let root = abs
             .parent()
             .ok_or_else(|| format!("config path has no parent: {}", abs.display()))?
@@ -345,11 +363,30 @@ pub fn find_repo_root(explicit_config: Option<&Path>) -> Result<(PathBuf, PathBu
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let raw =
         fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let mut config: Config =
-        toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    parse_config(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+}
+
+pub fn parse_config(raw: &str) -> Result<Config, String> {
+    let mut config: Config = toml::from_str(raw).map_err(|err: toml::de::Error| {
+        // Preserve the key and line without including an excerpt of the raw configuration.
+        let message = crate::seclint::redact(err.message());
+        err.span().map_or_else(
+            || message.to_string(),
+            |span| {
+                let line = raw
+                    .as_bytes()
+                    .iter()
+                    .take(span.start)
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                format!("line {line}: {message}")
+            },
+        )
+    })?;
     let normalize = |path: &mut Option<String>| {
         if let Some(path) = path {
-            *path = crate::gitdiff::repo_path(path).to_owned();
+            *path = crate::gitdiff::normalized_path(path);
         }
     };
     normalize(&mut config.codemap.openapi);
@@ -358,6 +395,29 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     normalize(&mut config.codemap.migrations_dir);
     if let Some(sql) = &mut config.arch_lint.sql_safety {
         normalize(&mut sql.migrations_dir);
+    }
+    normalize(&mut config.codemap.adrs_dir);
+    normalize(&mut config.frontend.routes_file);
+    config.codemap.output = crate::gitdiff::normalized_path(&config.codemap.output);
+    if let Some(env) = &mut config.arch_lint.env_sync {
+        normalize(&mut env.env_file);
+    }
+    if let Some(size) = &mut config.arch_lint.file_size {
+        for (path, limit) in std::mem::take(&mut size.allow_max) {
+            let path = crate::gitdiff::normalized_path(&path);
+            if size.allow_max.insert(path.clone(), limit).is_some() {
+                return Err(format!(
+                    "duplicate normalized arch_lint.file_size.allow_max key: {path}"
+                ));
+            }
+        }
+    }
+    for rule in &config.arch_lint.route_guards {
+        rule.required_patterns()?;
+    }
+    for owner in &config.impact.doc_owners {
+        crate::archlint::build_globset(&owner.paths)
+            .map_err(|err| format!("impact.doc_owners: {err}"))?;
     }
     Ok(config)
 }

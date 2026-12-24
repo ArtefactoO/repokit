@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_true")]
     pub forbid_fixed_sleep: bool,
