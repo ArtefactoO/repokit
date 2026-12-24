@@ -1,5 +1,6 @@
 use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::deps::DepGraph;
+use crate::gitdiff::Changes;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use std::fs;
@@ -20,6 +21,7 @@ pub fn collect_arch_violations(
     cfg: &ArchLintConfig,
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
+    base: Option<&str>,
 ) -> Result<Vec<ArchViolation>, String> {
     if cfg.rules.is_empty()
         && cfg.file_size.is_none()
@@ -27,6 +29,7 @@ pub fn collect_arch_violations(
         && !cfg.forbid_cycles
         && cfg.env_sync.is_none()
         && cfg.duplicates.is_none()
+        && cfg.sql_safety.is_none()
     {
         return Ok(Vec::new());
     }
@@ -113,7 +116,7 @@ pub fn collect_arch_violations(
     // God-file size budget check with per-file ratchet (allow_max)
     if let Some(fs_cfg) = &cfg.file_size {
         if fs_cfg.max_lines > 0 {
-            let mut seen_allowed = std::collections::BTreeSet::new();
+            let mut seen = std::collections::BTreeSet::new();
             for inc in &codemap_cfg.include_dirs {
                 let base = root.join(inc);
                 if !base.exists() {
@@ -147,17 +150,18 @@ pub fn collect_arch_violations(
                     {
                         continue;
                     }
+                    if !seen.insert(rel.clone()) {
+                        continue;
+                    }
                     let Ok(src) = fs::read_to_string(entry.path()) else {
                         continue;
                     };
                     let lines = src.lines().count();
-                    let ceiling = match fs_cfg.allow_max.get(&rel) {
-                        Some(&allowed) => {
-                            seen_allowed.insert(rel.clone());
-                            allowed
-                        }
-                        None => fs_cfg.max_lines,
-                    };
+                    let ceiling = fs_cfg
+                        .allow_max
+                        .get(&rel)
+                        .copied()
+                        .unwrap_or(fs_cfg.max_lines);
                     if lines > ceiling {
                         violations.push(ArchViolation {
                             rule: "file-size".to_string(),
@@ -172,28 +176,72 @@ pub fn collect_arch_violations(
                     }
                 }
             }
-            for allowed_file in fs_cfg.allow_max.keys() {
-                if !seen_allowed.contains(allowed_file) && !root.join(allowed_file).exists() {
-                    violations.push(ArchViolation {
-                        rule: "file-size".to_string(),
-                        file: allowed_file.clone(),
-                        line: 1,
-                        detail: "stale entry in arch_lint.file_size.allow_max (file removed)"
-                            .to_string(),
-                        reason: "remove obsolete ratchet entry from .repokit.toml".to_string(),
-                    });
-                }
+            for (file, lines) in crate::ratchet::reductions(root, fs_cfg)? {
+                use crate::ratchet::Reduction;
+                let detail = match lines {
+                    Reduction::UnderBudget(lines) if fs_cfg.strict_ratchet => format!(
+                        "file is now {lines} lines (<= max_lines {}); remove obsolete entry from arch_lint.file_size.allow_max (or run `repokit sync --ratchet`)",
+                        fs_cfg.max_lines
+                    ),
+                    Reduction::Delete =>
+                        "stale entry in arch_lint.file_size.allow_max (file removed); run `repokit sync --ratchet`".into(),
+                    Reduction::Tighten(lines) if fs_cfg.allow_max[&file] - lines >= 20 => {
+                        eprintln!("  [arch:file-size-ratchet] {file}: allowance {} can be lowered to {lines}; run repokit sync --ratchet", fs_cfg.allow_max[&file]);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                violations.push(ArchViolation {
+                    rule: "file-size-ratchet".into(),
+                    file,
+                    line: 1,
+                    detail,
+                    reason: String::new(),
+                });
             }
         }
     }
 
+    let comments_changed = cfg.comments.as_ref().is_some_and(|c| c.only_changed);
+    let comments_base = base.or(cfg
+        .comments
+        .as_ref()
+        .and_then(|c| c.only_changed_base.as_deref()));
+    let sql_changed = cfg.sql_safety.as_ref().is_some_and(|s| s.only_changed);
+    let changes = (comments_changed || sql_changed)
+        .then(|| {
+            Changes::collect(
+                root,
+                if comments_changed {
+                    comments_base
+                } else {
+                    base
+                },
+            )
+        })
+        .transpose()?;
     if let Some(c_cfg) = &cfg.comments {
-        let comment_violations = crate::commentlint::check_comments(root, c_cfg, codemap_cfg)?;
-        violations.extend(comment_violations);
+        let selected = changes.as_ref().filter(|_| comments_changed);
+        violations.extend(crate::commentlint::check_comments(
+            root,
+            c_cfg,
+            codemap_cfg,
+            selected,
+        )?);
+    }
+    if let Some(s_cfg) = &cfg.sql_safety {
+        let separate = (sql_changed && comments_changed && comments_base != base)
+            .then(|| Changes::collect(root, base))
+            .transpose()?;
+        let selected = separate
+            .as_ref()
+            .or(changes.as_ref())
+            .filter(|_| sql_changed);
+        violations.extend(crate::sqlsafety::check(root, s_cfg, codemap_cfg, selected)?);
     }
 
     if cfg.forbid_cycles {
-        for cyc in deps.find_cycles(&cfg.allow_cycle_modules) {
+        for cyc in deps.find_cycles(cfg)? {
             violations.push(ArchViolation {
                 rule: "module-cycle".to_string(),
                 file: cyc.first().cloned().unwrap_or_default(),
@@ -220,6 +268,7 @@ pub fn run_arch_lint(
     cfg: &ArchLintConfig,
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
+    base: Option<&str>,
 ) -> Result<(), String> {
     if cfg.rules.is_empty()
         && cfg.file_size.is_none()
@@ -227,12 +276,13 @@ pub fn run_arch_lint(
         && !cfg.forbid_cycles
         && cfg.env_sync.is_none()
         && cfg.duplicates.is_none()
+        && cfg.sql_safety.is_none()
     {
         println!("arch-lint: no rules configured ✓");
         return Ok(());
     }
 
-    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps)?;
+    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base)?;
     if violations.is_empty() {
         let mut extras = Vec::new();
         if let Some(f) = &cfg.file_size {
@@ -249,6 +299,9 @@ pub fn run_arch_lint(
         }
         if let Some(d) = &cfg.duplicates {
             extras.push(format!("no-dups(>={}L)", d.min_lines));
+        }
+        if cfg.sql_safety.is_some() {
+            extras.push("sql-safety".into());
         }
         let suffix = if extras.is_empty() {
             String::new()
@@ -273,7 +326,7 @@ pub fn run_arch_lint(
     Err(format!("arch-lint found {} violation(s)", violations.len()))
 }
 
-fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
+pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
     let mut b = GlobSetBuilder::new();
     for p in patterns {
         let g = Glob::new(p).map_err(|e| format!("invalid glob `{p}`: {e}"))?;
@@ -317,9 +370,9 @@ mod tests {
             forbid_cycles: false,
             allow_cycle_modules: vec![],
             env_sync: None,
-            duplicates: None,
+            ..Default::default()
         };
-        let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps).unwrap_err();
+        let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps, None).unwrap_err();
         assert!(err.contains("1 violation"));
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -340,6 +393,7 @@ mod tests {
             rules: vec![],
             file_size: Some(crate::config::FileSizeConfig {
                 max_lines: 15,
+                strict_ratchet: true,
                 exclude_patterns: vec![],
                 allow_max,
             }),
@@ -347,13 +401,13 @@ mod tests {
             forbid_cycles: false,
             allow_cycle_modules: vec![],
             env_sync: None,
-            duplicates: None,
+            ..Default::default()
         };
         let cm = CodemapConfig {
             include_dirs: vec!["src".into()],
             ..Default::default()
         };
-        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default()).unwrap_err();
+        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default(), None).unwrap_err();
         assert!(err.contains("1 violation"), "unexpected: {err}");
         let _ = fs::remove_dir_all(&tmp);
     }

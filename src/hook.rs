@@ -86,7 +86,7 @@ pub fn run_hook_stop(
         details.push(format!("[doc:{}] {}: {}", iss.code, iss.file, iss.message));
     }
 
-    let arch_violations = collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps)?;
+    let arch_violations = collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps, None)?;
     for v in arch_violations {
         details.push(format!(
             "[arch:{}] {}:{}: {}",

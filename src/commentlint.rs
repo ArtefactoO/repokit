@@ -1,9 +1,14 @@
+use crate::archlint::build_globset;
 use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, CommentLintConfig};
-use globset::{Glob, GlobSetBuilder};
+use crate::docrefs::DocRefs;
+use crate::gitdiff::Changes;
+use crate::indexer::language_for_ext;
 use regex::Regex;
 use std::fs;
 use std::path::Path;
+use std::sync::LazyLock;
+use tree_sitter::Parser;
 use walkdir::WalkDir;
 
 const DIRECTIVE_PREFIXES: &[&str] = &[
@@ -38,38 +43,11 @@ pub fn check_comments(
     root: &Path,
     cfg: &CommentLintConfig,
     codemap_cfg: &CodemapConfig,
+    changes: Option<&Changes>,
 ) -> Result<Vec<ArchViolation>, String> {
-    let mut allow_builder = GlobSetBuilder::new();
-    for p in &cfg.allow_files {
-        let g = Glob::new(p).map_err(|e| format!("invalid comment allow_files glob `{p}`: {e}"))?;
-        allow_builder.add(g);
-    }
-    let allow_set = allow_builder.build().map_err(|e| e.to_string())?;
-
-    let banner_re =
-        Regex::new(r"^[=\-*#~─━]{4,}|[=\-*#~─━]{4,}$|^[=\-*#~─━]{3,}\s+.+\s+[=\-*#~─━]{3,}$")
-            .map_err(|e| e.to_string())?;
-    let doc_path_re =
-        Regex::new(r"\b(docs/[a-zA-Z0-9_./-]+\.md|contracts/[a-zA-Z0-9_./-]+\.(?:ya?ml|json))\b")
-            .map_err(|e| e.to_string())?;
-    let adr_ref_re = Regex::new(r"\bADR-(\d{4})\b").map_err(|e| e.to_string())?;
-
-    // Collect existing ADR numbers once if docs/adr (or configured adrs_dir) exists
-    let mut existing_adrs = std::collections::BTreeSet::new();
-    if let Some(adrs_dir) = &codemap_cfg.adrs_dir {
-        if let Ok(entries) = fs::read_dir(root.join(adrs_dir)) {
-            let num_re = Regex::new(r"^(\d+)-").map_err(|e| e.to_string())?;
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(cap) = num_re.captures(&name) {
-                    if let Ok(n) = cap[1].parse::<u32>() {
-                        existing_adrs.insert(n);
-                    }
-                }
-            }
-        }
-    }
-
+    let allow_set = build_globset(&cfg.allow_files)?;
+    let references = DocRefs::new(root, codemap_cfg);
+    let mut seen = std::collections::BTreeSet::new();
     let mut violations = Vec::new();
 
     for inc in &codemap_cfg.include_dirs {
@@ -87,9 +65,9 @@ pub fn check_comments(
             }
             let path = entry.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
+            let Some(language) = language_for_ext(ext) else {
                 continue;
-            }
+            };
             let Ok(rel_path) = path.strip_prefix(root) else {
                 continue;
             };
@@ -99,182 +77,261 @@ pub fn check_comments(
                 .iter()
                 .any(|p| rel.contains(p.as_str()))
                 || allow_set.is_match(&rel)
+                || changes.is_some_and(|c| !c.files.contains(&rel))
+                || !seen.insert(rel.clone())
             {
                 continue;
             }
             let Ok(src) = fs::read_to_string(path) else {
                 continue;
             };
-            let is_py = ext == "py";
-            lint_file_comments(
-                root,
-                &rel,
-                &src,
-                is_py,
-                cfg,
-                codemap_cfg.adrs_dir.is_some(),
-                &existing_adrs,
-                &banner_re,
-                &doc_path_re,
-                &adr_ref_re,
-                &mut violations,
-            );
+            let mut parser = Parser::new();
+            parser.set_language(&language).map_err(|e| e.to_string())?;
+            if let Some(tree) = parser.parse(&src, None) {
+                for block in comment_blocks(tree.root_node(), &src) {
+                    let ctx = CommentContext {
+                        cfg,
+                        references: &references,
+                        check_adrs: codemap_cfg.adrs_dir.is_some(),
+                        changes,
+                        file: &rel,
+                    };
+                    ctx.check(&block, &mut violations);
+                }
+            }
         }
     }
 
     Ok(violations)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lint_file_comments(
-    root: &Path,
-    rel: &str,
-    src: &str,
-    is_py: bool,
-    cfg: &CommentLintConfig,
-    has_adrs_dir: bool,
-    existing_adrs: &std::collections::BTreeSet<u32>,
-    banner_re: &Regex,
-    doc_path_re: &Regex,
-    adr_ref_re: &Regex,
-    violations: &mut Vec<ArchViolation>,
-) {
-    let lines: Vec<&str> = src.lines().collect();
-    let mut i = 0usize;
-    while i < lines.len() {
-        let raw = lines[i];
-        let Some((indent, body, is_doc_syntax)) = parse_comment_line(raw, is_py) else {
-            i += 1;
-            continue;
-        };
+static BANNER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[=\-*#~─━]{4,}|[=\-*#~─━]{4,}$|^[=\-*#~─━]{3,}\s+.+\s+[=\-*#~─━]{3,}$").unwrap()
+});
+static CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?x)^(?:
+         (?:func|fn|def)\s+\w+\s*(?:\[[^\]]+\]\s*)?\(
+        |func\s*\([^)]*\)\s*\w+\s*\(
+        |type\s+\w+\s+struct\b
+        |return(?:\s+.+)?;
+        |(?:const|let|var)\s+\w+(?:\s*:\s*[^=]+)?\s*=\s*\S
+        |export\s+(?:default\s+)?(?:function|const|class|type|interface)\s+\w+
+        |import\s+.+\s+from\s+['\x22]
+        |pub\s+(?:fn|struct|enum)\s+\w+
+        |(?:if|for)\s*\(.+\)\s*\{
+        |class\s+\w+(?:\s+(?:extends|implements)\s+\w+)?\s*\{
+        |[\w.]+(?:\?\.)?\([^;]*\)\s*[;{]
+        |[\w.]+\s*(?::=|=)\s*.+[;{]
+        |[\w.]+\s*:=\s*\S
+        |if\s+\w+\s*!=\s*nil\s*\{
+    )\s*",
+    )
+    .unwrap()
+});
 
-        // Gather a contiguous comment block
-        let block_start = i;
-        let mut block_lines = vec![(i + 1, indent, body, is_doc_syntax)];
-        i += 1;
-        while i < lines.len() {
-            if let Some((ind2, b2, doc2)) = parse_comment_line(lines[i], is_py) {
-                block_lines.push((i + 1, ind2, b2, doc2));
-                i += 1;
-            } else {
-                break;
-            }
-        }
-
-        // Ignore block if any line opts out explicitly
-        if block_lines
-            .iter()
-            .any(|(_, _, b, _)| b.contains("comment-ok") || b.contains("arch-ok"))
-        {
-            continue;
-        }
-
-        // 1. Max consecutive comment block lines
-        if let Some(max_lines) = cfg.max_block_lines {
-            if block_lines.len() > max_lines {
-                violations.push(ArchViolation {
-                    rule: "comment-block-size".to_string(),
-                    file: rel.to_string(),
-                    line: block_start + 1,
-                    detail: format!(
-                        "comment block has {} lines (max: {max_lines})",
-                        block_lines.len()
-                    ),
-                    reason: "move long explanations to ADR/docs and keep code comments concise"
-                        .to_string(),
-                });
-            }
-        }
-
-        // 2. Banner separators + 3. Dead doc/ADR references
-        for &(line_no, _, text, _) in &block_lines {
-            if cfg.forbid_banners && banner_re.is_match(text) {
-                violations.push(ArchViolation {
-                    rule: "comment-banner".to_string(),
-                    file: rel.to_string(),
-                    line: line_no,
-                    detail: "visual banner separator comment".to_string(),
-                    reason: "avoid section divider banners in code".to_string(),
-                });
-            }
-            if cfg.check_doc_refs {
-                for cap in doc_path_re.captures_iter(text) {
-                    let doc_ref = &cap[1];
-                    if !root.join(doc_ref).exists() {
-                        violations.push(ArchViolation {
-                            rule: "comment-dead-doc-ref".to_string(),
-                            file: rel.to_string(),
-                            line: line_no,
-                            detail: format!("comment references missing path `{doc_ref}`"),
-                            reason: "remove or update stale doc reference".to_string(),
-                        });
-                    }
-                }
-                if has_adrs_dir {
-                    for cap in adr_ref_re.captures_iter(text) {
-                        if let Ok(num) = cap[1].parse::<u32>() {
-                            if !existing_adrs.contains(&num) {
-                                violations.push(ArchViolation {
-                                    rule: "comment-dead-adr-ref".to_string(),
-                                    file: rel.to_string(),
-                                    line: line_no,
-                                    detail: format!("comment references missing `ADR-{num:04}`"),
-                                    reason: "remove or update stale ADR reference".to_string(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Optional strict inline tag requirement (for indented comments inside function bodies)
-        if !cfg.require_inline_tags.is_empty() {
-            let (first_line, first_indent, first_text, first_is_doc) = block_lines[0];
-            let is_inline = first_indent > 0 && !first_is_doc;
-            if is_inline && !first_text.is_empty() && !is_directive(first_text) {
-                let has_tag = cfg
-                    .require_inline_tags
-                    .iter()
-                    .any(|tag| first_text.starts_with(tag.as_str()));
-                if !has_tag {
-                    violations.push(ArchViolation {
-                        rule: "comment-tag".to_string(),
-                        file: rel.to_string(),
-                        line: first_line,
-                        detail: format!(
-                            "inline comment missing required tag ({}): `{}`",
-                            cfg.require_inline_tags.join("|"),
-                            truncate(first_text, 60)
-                        ),
-                        reason: "inline comments must state WHY/INVARIANT/SECURITY or be removed"
-                            .to_string(),
-                    });
-                }
-            }
-        }
-    }
+struct Comment<'a> {
+    line: usize,
+    indent: usize,
+    doc: bool,
+    block: bool,
+    lines: Vec<&'a str>,
 }
 
-fn parse_comment_line(raw: &str, is_py: bool) -> Option<(usize, &str, bool)> {
-    let trimmed = raw.trim_start();
-    let indent = raw.len() - trimmed.len();
-    if is_py {
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            return Some((indent, rest.trim(), false));
+fn comment_blocks<'a>(root: tree_sitter::Node<'_>, src: &'a str) -> Vec<Comment<'a>> {
+    let mut result: Vec<Comment<'_>> = Vec::new();
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        let text = &src[node.byte_range()];
+        let pos = node.start_position();
+        if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
+            let prefix = &src[node.start_byte() - pos.column..node.start_byte()];
+            let inline = !prefix.trim().is_empty();
+            let (block, doc, lines) = if let Some(body) = text.strip_prefix("/*") {
+                let body = body.strip_suffix("*/").unwrap_or(body);
+                let body = if text.starts_with("/**") || text.starts_with("/*!") {
+                    body.strip_prefix(['*', '!']).unwrap_or(body)
+                } else {
+                    body
+                };
+                (
+                    true,
+                    text.starts_with("/**") || text.starts_with("/*!"),
+                    body.split('\n')
+                        .map(|s| {
+                            let s = s.trim();
+                            s.strip_prefix("* ")
+                                .unwrap_or(if matches!(s, "*" | "!") { "" } else { s })
+                                .trim()
+                        })
+                        .collect(),
+                )
+            } else if !inline {
+                let (body, doc) = parse_comment_line(text);
+                if let Some(last) = result.last_mut() {
+                    if !last.block && last.doc == doc && last.line + last.lines.len() == pos.row + 1
+                    {
+                        last.lines.push(body);
+                        continue;
+                    }
+                }
+                (false, doc, vec![body])
+            } else {
+                continue;
+            };
+            result.push(Comment {
+                line: pos.row + 1,
+                indent: pos.column,
+                doc,
+                block,
+                lines,
+            });
+            continue;
         }
-        return None;
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        nodes.extend(children.into_iter().rev());
     }
-    if let Some(rest) = trimmed.strip_prefix("///") {
-        return Some((indent, rest.trim(), true));
+    result
+}
+
+fn parse_comment_line(text: &str) -> (&str, bool) {
+    for marker in ["///", "//!"] {
+        if let Some(body) = text.strip_prefix(marker) {
+            return (body.trim(), true);
+        }
     }
-    if let Some(rest) = trimmed.strip_prefix("//!") {
-        return Some((indent, rest.trim(), true));
+    (
+        text.strip_prefix("//")
+            .or_else(|| text.strip_prefix('#'))
+            .unwrap_or(text)
+            .trim(),
+        false,
+    )
+}
+
+struct CommentContext<'a> {
+    cfg: &'a CommentLintConfig,
+    references: &'a DocRefs<'a>,
+    check_adrs: bool,
+    changes: Option<&'a Changes>,
+    file: &'a str,
+}
+
+impl CommentContext<'_> {
+    fn check(&self, block: &Comment<'_>, violations: &mut Vec<ArchViolation>) {
+        if block
+            .lines
+            .iter()
+            .any(|text| text.contains("comment-ok") || text.contains("arch-ok"))
+        {
+            return;
+        }
+
+        let changed = |line| self.changes.is_none_or(|c| c.line_changed(self.file, line));
+        let mut add = |line, rule: &str, detail, reason: &str| {
+            violations.push(ArchViolation {
+                rule: rule.into(),
+                file: self.file.into(),
+                line,
+                detail,
+                reason: reason.into(),
+            });
+        };
+        let touched = (block.line..block.line + block.lines.len()).find(|&line| changed(line));
+        if let Some(line) = touched {
+            if self
+                .cfg
+                .max_block_lines
+                .is_some_and(|max| block.lines.len() > max)
+            {
+                let max = self.cfg.max_block_lines.unwrap();
+                add(
+                    line,
+                    "comment-block-size",
+                    format!("comment block has {} lines (max: {max})", block.lines.len()),
+                    "move long explanations to ADR/docs and keep code comments concise",
+                );
+            }
+        }
+
+        for (offset, &body) in block.lines.iter().enumerate() {
+            let line = block.line + offset;
+            if !changed(line) {
+                continue;
+            }
+            if self.cfg.forbid_banners && BANNER.is_match(body) {
+                add(
+                    line,
+                    "comment-banner",
+                    "visual banner separator comment".into(),
+                    "avoid section divider banners in code",
+                );
+            }
+            if self.cfg.check_doc_refs {
+                for (reference, adr) in self.references.missing(body, self.check_adrs) {
+                    let rule = if adr {
+                        "comment-dead-adr-ref"
+                    } else {
+                        "comment-dead-doc-ref"
+                    };
+                    let label = if adr { "" } else { "path " };
+                    add(
+                        line,
+                        rule,
+                        format!("comment references missing {label}`{}`", reference.as_str()),
+                        "remove or update stale doc reference",
+                    );
+                }
+            }
+            if self.cfg.forbid_commented_code
+                && !block.doc
+                && !is_directive(body)
+                && CODE.is_match(body)
+            {
+                add(
+                    line,
+                    "commented-code",
+                    format!(
+                        "comment appears to contain disabled code: `{}`",
+                        truncate(body, 60)
+                    ),
+                    "remove disabled code or mark an intentional example with comment-ok",
+                );
+            }
+        }
+
+        if let Some((offset, &text)) = block
+            .lines
+            .iter()
+            .enumerate()
+            .find(|(_, text)| !text.is_empty())
+        {
+            let line = block.line + offset;
+            if changed(line)
+                && block.indent > 0
+                && !block.doc
+                && !is_directive(text)
+                && !self.cfg.require_inline_tags.is_empty()
+                && !self
+                    .cfg
+                    .require_inline_tags
+                    .iter()
+                    .any(|tag| text.starts_with(tag))
+            {
+                add(
+                    line,
+                    "comment-tag",
+                    format!(
+                        "inline comment missing required tag ({}): `{}`",
+                        self.cfg.require_inline_tags.join("|"),
+                        truncate(text, 60)
+                    ),
+                    "inline comments must state WHY/INVARIANT/SECURITY or be removed",
+                );
+            }
+        }
     }
-    if let Some(rest) = trimmed.strip_prefix("//") {
-        return Some((indent, rest.trim(), false));
-    }
-    None
 }
 
 fn is_directive(text: &str) -> bool {
@@ -327,10 +384,10 @@ func Run() {
             forbid_banners: true,
             check_doc_refs: true,
             require_inline_tags: vec!["WHY:".into(), "INVARIANT:".into()],
-            allow_files: vec![],
+            ..Default::default()
         };
 
-        let v = check_comments(&tmp, &cfg, &cm).unwrap();
+        let v = check_comments(&tmp, &cfg, &cm, None).unwrap();
         let rules: Vec<&str> = v.iter().map(|x| x.rule.as_str()).collect();
         assert!(rules.contains(&"comment-block-size"), "got {rules:?}");
         assert!(rules.contains(&"comment-banner"), "got {rules:?}");
@@ -364,9 +421,9 @@ func Run() {
             forbid_banners: false,
             check_doc_refs: false,
             require_inline_tags: vec!["WHY:".into(), "SECURITY:".into()],
-            allow_files: vec![],
+            ..Default::default()
         };
-        let v = check_comments(&tmp, &cfg, &cm).unwrap();
+        let v = check_comments(&tmp, &cfg, &cm, None).unwrap();
         assert_eq!(
             v.len(),
             1,
@@ -374,5 +431,54 @@ func Run() {
         );
         assert_eq!(v[0].rule, "comment-tag");
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn checks_block_comments_and_ignores_literals_examples_and_prose() {
+        let root = std::env::temp_dir().join(format!("repokit-blocks-{}", std::process::id()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        let sample = r#"
+const text = "https://example.test/* const fake = 1; */";
+const template = §/* docs/99 */§;
+function run() {
+    // return nil on timeout
+    // if user is authenticated, continue
+    // Состояние меняется только после сохранения в БД.
+    // import configuration from the workspace before enabling the feature
+    const n = 1; /* See docs/99 §5 */
+    /*
+     * === BANNER ===
+     * let disabled = 1;
+     * Здесь описано, почему значение по умолчанию безопасно.
+     */
+    /** A code example:
+     * if (ready) {
+     *   send();
+     * }
+     */
+    /* nolint return false; */
+    /* let allowed = 1; comment-ok */
+}
+"#;
+        let sample = sample.replace("§/* docs/99 */§", "\x60/* docs/99 */\x60");
+        fs::write(root.join("src/a.ts"), sample).unwrap();
+        let cfg = CommentLintConfig {
+            check_doc_refs: true,
+            forbid_commented_code: true,
+            forbid_banners: true,
+            ..Default::default()
+        };
+        let codemap = CodemapConfig {
+            include_dirs: vec!["src".into()],
+            ..Default::default()
+        };
+        let violations = check_comments(&root, &cfg, &codemap, None).unwrap();
+        assert_eq!(
+            violations
+                .iter()
+                .map(|v| v.rule.as_str())
+                .collect::<Vec<_>>(),
+            ["comment-dead-doc-ref", "comment-banner", "commented-code"]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

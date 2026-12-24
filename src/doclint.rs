@@ -212,8 +212,9 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, S
     }
     let set = builder.build().map_err(|e| e.to_string())?;
 
-    let mut out = Vec::new();
+    let mut matched = std::collections::BTreeMap::new();
     for entry in WalkDir::new(root)
+        .follow_links(false)
         .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
@@ -222,7 +223,8 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, S
         })
     {
         let Ok(entry) = entry else { continue };
-        if !entry.file_type().is_file() {
+        let symlink = entry.file_type().is_symlink();
+        if !(entry.file_type().is_file() || symlink && entry.path().is_file()) {
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
@@ -230,9 +232,21 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, S
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if set.is_match(&rel_str) {
-            out.push(entry.path().to_path_buf());
+            let canonical = entry
+                .path()
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve {}: {e}", entry.path().display()))?;
+            let candidate = (symlink, entry.path().to_path_buf());
+            let preferred = matched
+                .entry(canonical)
+                .or_insert_with(|| candidate.clone());
+            if candidate < *preferred {
+                *preferred = candidate;
+            }
         }
     }
+    let mut out: Vec<_> = matched.into_values().map(|(_, path)| path).collect();
+    out.sort();
     Ok(out)
 }
 
@@ -396,5 +410,23 @@ mod tests {
         // Should catch all 5: agents_bloat, broken_anchor, broken_link, broken_path, line_ref
         assert!(err.contains("5 issue(s)"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn follows_matching_file_symlinks_and_checks_canonical_file_once() {
+        let root = std::env::temp_dir().join(format!("repokit-doc-symlink-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("AGENTS.md"), "# Agent instructions").unwrap();
+        std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
+        assert_eq!(
+            collect_doc_files(&root, &["CLAUDE.md".into()]).unwrap(),
+            vec![root.join("CLAUDE.md")]
+        );
+        assert_eq!(
+            collect_doc_files(&root, &["**/*.md".into()]).unwrap(),
+            vec![root.join("AGENTS.md")]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

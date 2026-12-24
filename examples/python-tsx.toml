@@ -11,6 +11,7 @@ migrations_dir = "services/api/migrations"
 env_file = ".env.example"
 package_json = "apps/mobile/package.json"
 show_module_deps = true
+strip_dead_doc_refs = true
 
 [frontend]
 primitives_files = ["apps/mobile/src/components/ui.tsx"]
@@ -33,3 +34,9 @@ reason = "data-слой не должен зависеть от UI"
 
 [arch_lint.file_size]
 max_lines = 500
+strict_ratchet = true
+
+[arch_lint.comments]
+check_doc_refs = true
+forbid_commented_code = true
+only_changed = true

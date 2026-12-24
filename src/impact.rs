@@ -1,10 +1,11 @@
 use crate::config::Config;
 use crate::deps::DepGraph;
+use crate::docrefs::DocRefs;
 use crate::frontend::extract_api_consumers;
+use crate::gitdiff::Changes;
 use globset::{Glob, GlobSetBuilder};
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 pub fn run_impact(
     root: &Path,
@@ -12,20 +13,21 @@ pub fn run_impact(
     known_modules: &BTreeSet<String>,
     deps: &DepGraph,
     base_ref: Option<&str>,
+    brief: bool,
 ) -> Result<(), String> {
-    let changed_files = collect_changed_files(root, base_ref)?;
+    let changed_files = Changes::collect(root, base_ref)?.files;
     if changed_files.is_empty() {
-        println!("impact: no changed files detected");
+        if brief {
+            println!("# Impact brief\n\nNo changed files detected.");
+        } else {
+            println!("impact: no changed files detected");
+        }
         return Ok(());
     }
 
     let mut changed_modules = BTreeSet::new();
     for f in &changed_files {
-        let is_code = matches!(
-            Path::new(f).extension().and_then(|s| s.to_str()),
-            Some("go" | "ts" | "tsx" | "mts" | "py" | "rs")
-        );
-        if !is_code {
+        if !is_source(f) {
             continue;
         }
         if let Some(parent) = Path::new(f).parent() {
@@ -81,6 +83,62 @@ pub fn run_impact(
         }
     }
 
+    let contracts = crate::contractdiff::collect(root, &cfg.codemap, &changed_files, base_ref)?;
+    if brief {
+        for file in changed_files.iter().chain(downstream.iter()) {
+            let mut dir = Path::new(file).parent();
+            while let Some(parent) = dir {
+                let candidate = parent.join("AGENTS.md");
+                if root.join(&candidate).is_file() {
+                    docs_to_check.insert(candidate.to_string_lossy().into_owned());
+                }
+                dir = parent.parent();
+            }
+        }
+        let refs = DocRefs::new(root, &cfg.codemap);
+        for file in changed_files.iter().chain(docs_to_check.clone().iter()) {
+            if let Ok(content) = std::fs::read_to_string(root.join(file)) {
+                docs_to_check.extend(refs.referenced_adrs(&content).cloned());
+            }
+        }
+        println!("# Impact brief\n\n## Summary\n\n{} changed file(s), {} changed module(s), {} downstream module(s).",
+            changed_files.len(), changed_modules.len(), downstream.len());
+        list("Changed files", &changed_files, 20);
+        list("Changed modules", &changed_modules, 20);
+        list("Transitive blast radius", &downstream, 20);
+        print_contracts(&contracts, true);
+        let mut critical = BTreeSet::new();
+        if let Some(size) = &cfg.arch_lint.file_size {
+            for file in &changed_files {
+                let allowed = size.allow_max.get(file);
+                let limit = allowed.copied().unwrap_or(size.max_lines);
+                if limit == 0
+                    || (allowed.is_none() && !is_source(file))
+                    || cfg
+                        .codemap
+                        .exclude_patterns
+                        .iter()
+                        .chain(size.exclude_patterns.iter())
+                        .any(|pattern| file.contains(pattern))
+                {
+                    continue;
+                }
+                if let Ok(src) = std::fs::read_to_string(root.join(file)) {
+                    let lines = src.lines().count();
+                    if allowed.is_some() || lines as f64 >= limit as f64 * 0.85 {
+                        critical.insert(format!("{file} ({lines}/{limit} lines)"));
+                    }
+                }
+            }
+        }
+        list("Size-critical files in diff", &critical, 20);
+        if api_touched {
+            list("Frontend API consumers", &frontend_consumers, 20);
+        }
+        list("Required Reading", &docs_to_check, 20);
+        return Ok(());
+    }
+
     println!("Changed files ({}):", changed_files.len());
     for f in changed_files.iter().take(20) {
         println!("  - {f}");
@@ -123,45 +181,61 @@ pub fn run_impact(
         }
     }
 
+    if !contracts.is_empty() {
+        print_contracts(&contracts, false);
+    }
     Ok(())
 }
 
-fn collect_changed_files(root: &Path, base_ref: Option<&str>) -> Result<BTreeSet<String>, String> {
-    let mut files = BTreeSet::new();
+fn is_source(file: &str) -> bool {
+    matches!(
+        Path::new(file).extension().and_then(|ext| ext.to_str()),
+        Some("go" | "ts" | "tsx" | "mts" | "py" | "rs")
+    )
+}
 
-    if let Some(base) = base_ref {
-        let out = Command::new("git")
-            .args(["diff", "--name-only", &format!("{base}...HEAD")])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("failed to run git diff: {e}"))?;
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    files.insert(t.to_string());
-                }
+fn list(title: &str, values: &BTreeSet<String>, limit: usize) {
+    println!("\n### {title}\n");
+    if values.is_empty() {
+        println!("None.");
+    }
+    for value in values.iter().take(limit) {
+        println!("- {value}");
+    }
+    if values.len() > limit {
+        println!("- … and {} more", values.len() - limit);
+    }
+}
+
+fn print_contracts(contracts: &[(String, Vec<String>)], brief: bool) {
+    if brief {
+        println!("\n## Contract Changes\n");
+    } else {
+        println!("\nContract changes:");
+    }
+    if contracts.is_empty() {
+        println!("None.");
+    }
+    for (title, items) in contracts {
+        if brief {
+            println!("\n### {title}\n");
+        } else {
+            println!("  {title}:");
+        }
+        if items.is_empty() {
+            println!("  No tracked contract changes.");
+        }
+        let limit = if brief { items.len() } else { 6 };
+        for item in items.iter().take(limit) {
+            if brief {
+                let prefix = if item.starts_with("  ") { "  " } else { "" };
+                println!("{prefix}- {item}", item = item.trim());
+            } else {
+                println!("    {item}");
             }
         }
-    }
-
-    // Always include working tree modifications (staged + unstaged + untracked)
-    let st = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("failed to run git status: {e}"))?;
-    if st.status.success() {
-        for line in String::from_utf8_lossy(&st.stdout).lines() {
-            if line.len() >= 4 {
-                let raw = line[3..].trim();
-                let path = raw.rsplit(" -> ").next().unwrap_or(raw).trim_matches('"');
-                if !path.is_empty() {
-                    files.insert(path.to_string());
-                }
-            }
+        if items.len() > limit {
+            println!("    ... +{} more", items.len() - limit);
         }
     }
-
-    Ok(files)
 }

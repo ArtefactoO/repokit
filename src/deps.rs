@@ -1,4 +1,5 @@
-use crate::config::CodemapConfig;
+use crate::archlint::build_globset;
+use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::indexer::RepoIndex;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -37,8 +38,63 @@ impl DepGraph {
         visited
     }
 
-    pub fn find_cycles(&self, allow_modules: &[String]) -> Vec<Vec<String>> {
-        let allowed: BTreeSet<&str> = allow_modules.iter().map(|s| s.as_str()).collect();
+    pub fn find_cycles(&self, cfg: &ArchLintConfig) -> Result<Vec<Vec<String>>, String> {
+        let allowed: BTreeSet<&str> = cfg.allow_cycle_modules.iter().map(String::as_str).collect();
+        let mut ignored = BTreeSet::new();
+        for edge in &cfg.allow_cycle_edges {
+            let (from, to) = edge
+                .split_once("->")
+                .filter(|(from, to)| {
+                    !from.trim().is_empty() && !to.trim().is_empty() && !to.contains("->")
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "invalid allow_cycle_edges entry {edge}; expected from_module -> to_module"
+                    )
+                })?;
+            ignored.insert((from.trim(), to.trim()));
+        }
+        let rules: Vec<_> = cfg
+            .rules
+            .iter()
+            .filter(|rule| !rule.forbid_imports.is_empty())
+            .map(|rule| {
+                Ok::<_, String>((
+                    build_globset(&rule.from)?,
+                    build_globset(&rule.forbid_imports)?,
+                    build_globset(&rule.allow_files)?,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        if rules.iter().any(|(_, _, allow)| !allow.is_empty()) {
+            let mut covered = BTreeMap::new();
+            for imp in &self.file_imports {
+                let mut matching = rules
+                    .iter()
+                    .filter(|(from, to, _)| {
+                        (from.is_match(&imp.file) || from.is_match(&imp.from_module))
+                            && to.is_match(&imp.target_module)
+                    })
+                    .peekable();
+                let permitted = matching.peek().is_some()
+                    && matching.all(|(_, _, allow)| allow.is_match(&imp.file));
+                covered
+                    .entry((imp.from_module.as_str(), imp.target_module.as_str()))
+                    .and_modify(|all: &mut bool| *all &= permitted)
+                    .or_insert(permitted);
+            }
+            ignored.extend(
+                covered
+                    .into_iter()
+                    .filter_map(|(edge, allowed)| allowed.then_some(edge)),
+            );
+        }
+        let mut adjacency = self.module_deps.clone();
+        for (from, to) in ignored {
+            if let Some(targets) = adjacency.get_mut(from) {
+                targets.remove(to);
+            }
+        }
         let mut color: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
         let mut stack: Vec<&str> = Vec::new();
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
@@ -89,14 +145,14 @@ impl DepGraph {
             color.insert(u, 2);
         }
 
-        for node in self.module_deps.keys() {
+        for node in adjacency.keys() {
             if allowed.contains(node.as_str()) {
                 continue;
             }
             if color.get(node.as_str()).copied().unwrap_or(0) == 0 {
                 dfs(
                     node.as_str(),
-                    &self.module_deps,
+                    &adjacency,
                     &allowed,
                     &mut color,
                     &mut stack,
@@ -105,7 +161,7 @@ impl DepGraph {
                 );
             }
         }
-        cycles
+        Ok(cycles)
     }
 }
 
@@ -392,10 +448,62 @@ mod tests {
             .or_default()
             .insert("d".into());
 
-        let cycles = g.find_cycles(&[]);
+        let cycles = g.find_cycles(&ArchLintConfig::default()).unwrap();
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0], vec!["a", "b", "a"]);
 
-        assert!(g.find_cycles(&["b".into()]).is_empty());
+        assert!(g
+            .find_cycles(&ArchLintConfig {
+                allow_cycle_modules: vec!["b".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn exempts_cycle_edge_only_when_all_file_imports_are_allowed() {
+        let api = "web/src/api";
+        let components = "web/src/components";
+        let mut graph = DepGraph {
+            module_deps: BTreeMap::from([
+                (api.into(), BTreeSet::from([components.into()])),
+                (components.into(), BTreeSet::from([api.into()])),
+            ]),
+            file_imports: vec![
+                FileImport {
+                    file: format!("{api}/ws.ts"),
+                    from_module: api.into(),
+                    target_module: components.into(),
+                    line: 1,
+                },
+                FileImport {
+                    file: format!("{components}/X.tsx"),
+                    from_module: components.into(),
+                    target_module: api.into(),
+                    line: 2,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut cfg: ArchLintConfig = toml::from_str(
+            r#"
+[[rules]]
+name = "api-boundary"
+from = ["web/src/api/**"]
+forbid_imports = ["web/src/components"]
+allow_files = ["web/src/api/ws.ts"]
+"#,
+        )
+        .unwrap();
+        assert!(graph.find_cycles(&cfg).unwrap().is_empty());
+        graph.file_imports.push(FileImport {
+            file: format!("{api}/bad.ts"),
+            from_module: api.into(),
+            target_module: components.into(),
+            line: 3,
+        });
+        assert_eq!(graph.find_cycles(&cfg).unwrap().len(), 1);
+        cfg.allow_cycle_edges.push(format!("{components} -> {api}"));
+        assert!(graph.find_cycles(&cfg).unwrap().is_empty());
     }
 }

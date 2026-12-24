@@ -55,6 +55,8 @@ pub struct CodemapConfig {
     pub package_json: Option<String>,
     #[serde(default = "default_true")]
     pub show_module_deps: bool,
+    #[serde(default = "default_true")]
+    pub strip_dead_doc_refs: bool,
     #[serde(default)]
     pub module_notes: BTreeMap<String, String>,
     #[serde(default)]
@@ -77,6 +79,7 @@ impl Default for CodemapConfig {
             env_file: None,
             package_json: None,
             show_module_deps: true,
+            strip_dead_doc_refs: true,
             module_notes: BTreeMap::new(),
             domain_docs: Vec::new(),
         }
@@ -146,9 +149,33 @@ pub struct ArchLintConfig {
     #[serde(default)]
     pub allow_cycle_modules: Vec<String>,
     #[serde(default)]
+    pub allow_cycle_edges: Vec<String>,
+    #[serde(default)]
+    pub sql_safety: Option<SqlSafetyConfig>,
+    #[serde(default)]
     pub env_sync: Option<EnvSyncConfig>,
     #[serde(default)]
     pub duplicates: Option<DuplicateLintConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SqlSafetyConfig {
+    #[serde(default)]
+    pub migrations_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub forbid_not_null_without_default: bool,
+    #[serde(default = "default_true")]
+    pub forbid_drop_table: bool,
+    #[serde(default = "default_true")]
+    pub forbid_drop_column: bool,
+    #[serde(default = "default_true")]
+    pub forbid_index_without_concurrently: bool,
+    #[serde(default = "default_true")]
+    pub forbid_alter_column_type: bool,
+    #[serde(default)]
+    pub allow_files: Vec<String>,
+    #[serde(default)]
+    pub only_changed: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -166,6 +193,10 @@ pub struct DuplicateLintConfig {
     #[serde(default = "default_dup_min_lines")]
     pub min_lines: usize,
     #[serde(default)]
+    pub normalize_literals: bool,
+    #[serde(default = "default_one_f64")]
+    pub similarity: f64,
+    #[serde(default)]
     pub allow_files: Vec<String>,
 }
 
@@ -173,9 +204,15 @@ impl Default for DuplicateLintConfig {
     fn default() -> Self {
         Self {
             min_lines: default_dup_min_lines(),
+            normalize_literals: false,
+            similarity: default_one_f64(),
             allow_files: Vec::new(),
         }
     }
+}
+
+fn default_one_f64() -> f64 {
+    1.0
 }
 
 fn default_dup_min_lines() -> usize {
@@ -191,14 +228,22 @@ pub struct CommentLintConfig {
     #[serde(default)]
     pub check_doc_refs: bool,
     #[serde(default)]
+    pub forbid_commented_code: bool,
+    #[serde(default)]
+    pub only_changed: bool,
+    #[serde(default)]
+    pub only_changed_base: Option<String>,
+    #[serde(default)]
     pub require_inline_tags: Vec<String>,
     #[serde(default)]
     pub allow_files: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct FileSizeConfig {
     pub max_lines: usize,
+    #[serde(default = "default_true")]
+    pub strict_ratchet: bool,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
     #[serde(default)]

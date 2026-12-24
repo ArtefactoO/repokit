@@ -340,6 +340,10 @@ pub fn extract_env_vars(root: &Path, env_file: &str) -> Result<Vec<String>, Stri
     }
     let raw =
         fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    Ok(env_var_names(&raw))
+}
+
+pub fn env_var_names(raw: &str) -> Vec<String> {
     let mut vars = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
@@ -353,7 +357,7 @@ pub fn extract_env_vars(root: &Path, env_file: &str) -> Result<Vec<String>, Stri
             }
         }
     }
-    Ok(vars)
+    vars
 }
 
 pub fn extract_package_scripts(

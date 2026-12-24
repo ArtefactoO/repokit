@@ -3,19 +3,25 @@ mod audit;
 mod codemap;
 mod commentlint;
 mod config;
+mod contractdiff;
 mod deps;
 mod doclint;
+mod docrefs;
 mod doctor;
 mod duplint;
 mod envsync;
 mod extractors;
 mod frontend;
+mod gitdiff;
 mod hook;
 mod impact;
 mod indexer;
 mod init;
+mod ratchet;
+mod sql;
+mod sqlsafety;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -32,6 +38,13 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct ChangedBase {
+    /// Git base for checks configured with only_changed
+    #[arg(long, visible_alias = "changed-base")]
+    base: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -54,11 +67,34 @@ enum Commands {
     /// Validate documentation links, line-ref rules, AGENTS.md budgets, and live code anchors
     DocLint,
     /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
-    ArchLint,
+    ArchLint(ChangedBase),
     /// Run all CI checks in one shot: codemap --check + doc-lint + arch-lint
-    Check,
+    Check(ChangedBase),
     /// Regenerate CODEMAP.md and immediately run doc-lint + arch-lint
-    Sync,
+    Sync {
+        #[command(flatten)]
+        changed: ChangedBase,
+        /// Tighten per-file size allowances before regenerating CODEMAP.md
+        #[arg(long)]
+        ratchet: bool,
+    },
+    /// Tighten per-file size allowances in the configuration
+    Ratchet {
+        /// Check for possible reductions without writing
+        #[arg(long)]
+        check: bool,
+    },
+    /// Git merge driver for generated CODEMAP.md
+    MergeCodemap {
+        /// Git's temporary file for the common ancestor (%O)
+        base: PathBuf,
+        /// Git's temporary file for the current side (%A)
+        ours: PathBuf,
+        /// Git's temporary file for the incoming side (%B)
+        theirs: PathBuf,
+        /// Write here instead of the current side
+        output: Option<PathBuf>,
+    },
     /// Run Stop-hook handler for Antigravity, Claude Code, or Codex
     HookStop {
         /// Hook protocol format: agy, claude, or codex
@@ -75,6 +111,9 @@ enum Commands {
         /// Git base ref for diff (e.g. origin/main)
         #[arg(long)]
         base: Option<String>,
+        /// Render a Markdown review brief with contract changes
+        #[arg(long)]
+        brief: bool,
     },
     /// Search exported and top-level symbols in the live tree-sitter index
     Symbols {
@@ -127,62 +166,46 @@ fn run(cli: Cli) -> Result<(), String> {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             doclint::run_doc_lint(&root, &cfg, &index)
         }
-        Commands::ArchLint => {
+        Commands::ArchLint(changed) => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            archlint::run_arch_lint(&root, &cfg.arch_lint, &cfg.codemap, &dep_graph)
+            archlint::run_arch_lint(
+                &root,
+                &cfg.arch_lint,
+                &cfg.codemap,
+                &dep_graph,
+                changed.base.as_deref(),
+            )
         }
-        Commands::Check => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            let mut failed = Vec::new();
-            if let Err(e) = codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, true) {
-                eprintln!("repokit: {e}");
-                failed.push("codemap");
+        Commands::Check(changed) => run_checks(&root, &cfg, changed.base.as_deref(), true),
+        Commands::Sync { changed, ratchet } => {
+            if ratchet {
+                ratchet::run(&root, &cfg_path, &cfg, false)?;
             }
-            if let Err(e) = doclint::run_doc_lint(&root, &cfg, &index) {
-                eprintln!("repokit: {e}");
-                failed.push("doc-lint");
-            }
-            if let Err(e) = archlint::run_arch_lint(&root, &cfg.arch_lint, &cfg.codemap, &dep_graph)
-            {
-                eprintln!("repokit: {e}");
-                failed.push("arch-lint");
-            }
-            if !failed.is_empty() {
-                return Err(format!("check failed: {}", failed.join(", ")));
-            }
-            Ok(())
+            let cfg = if ratchet {
+                config::load_config(&cfg_path)?
+            } else {
+                cfg
+            };
+            run_checks(&root, &cfg, changed.base.as_deref(), false)
         }
-        Commands::Sync => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, false)?;
-            let mut failed = Vec::new();
-            if let Err(e) = doclint::run_doc_lint(&root, &cfg, &index) {
-                eprintln!("repokit: {e}");
-                failed.push("doc-lint");
-            }
-            if let Err(e) = archlint::run_arch_lint(&root, &cfg.arch_lint, &cfg.codemap, &dep_graph)
-            {
-                eprintln!("repokit: {e}");
-                failed.push("arch-lint");
-            }
-            if !failed.is_empty() {
-                return Err(format!("sync failed: {}", failed.join(", ")));
-            }
-            Ok(())
-        }
+        Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check),
+        Commands::MergeCodemap {
+            base: _,
+            ours,
+            theirs: _,
+            output,
+        } => codemap::merge_codemap(&root, &cfg, output.as_deref().unwrap_or(&ours)),
         Commands::Audit => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             audit::run_audit(&root, &cfg, &index, &dep_graph)
         }
-        Commands::Impact { base } => {
+        Commands::Impact { base, brief } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             let known: std::collections::BTreeSet<String> = index.modules.keys().cloned().collect();
-            impact::run_impact(&root, &cfg, &known, &dep_graph, base.as_deref())
+            impact::run_impact(&root, &cfg, &known, &dep_graph, base.as_deref(), brief)
         }
         Commands::Symbols { query, limit } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
@@ -235,4 +258,37 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn run_checks(
+    root: &std::path::Path,
+    cfg: &config::Config,
+    base: Option<&str>,
+    check: bool,
+) -> Result<(), String> {
+    let index = indexer::build_index(root, &cfg.codemap)?;
+    let deps = deps::build_dep_graph(root, &cfg.codemap, &index)?;
+    let codemap = codemap::run_codemap(root, cfg, &index, &deps, None, check);
+    if !check && codemap.is_err() {
+        return codemap;
+    } else if let Err(error) = &codemap {
+        eprintln!("repokit: {error}");
+    }
+    let mut failed = Vec::new();
+    if check && codemap.is_err() {
+        failed.push("codemap");
+    }
+    if let Err(error) = doclint::run_doc_lint(root, cfg, &index) {
+        eprintln!("repokit: {error}");
+        failed.push("doc-lint");
+    }
+    if let Err(error) = archlint::run_arch_lint(root, &cfg.arch_lint, &cfg.codemap, &deps, base) {
+        eprintln!("repokit: {error}");
+        failed.push("arch-lint");
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let command = if check { "check" } else { "sync" };
+    Err(format!("{command} failed: {}", failed.join(", ")))
 }

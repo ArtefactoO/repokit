@@ -86,6 +86,14 @@ const HARD_SKIP_DIRS: &[&str] = &[
 ];
 
 pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
+    build(root, cfg, false)
+}
+
+pub fn build_merge_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
+    build(root, cfg, true)
+}
+
+fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<RepoIndex, String> {
     let mut index = RepoIndex::default();
 
     for inc in &cfg.include_dirs {
@@ -122,6 +130,14 @@ pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String
             let Ok(src) = fs::read_to_string(path) else {
                 continue;
             };
+
+            if check_conflicts
+                && src
+                    .lines()
+                    .any(|line| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> "))
+            {
+                return Err(format!("unresolved merge conflict in {rel}"));
+            }
 
             let dir = Path::new(&rel)
                 .parent()
@@ -194,7 +210,11 @@ impl Lang {
 }
 
 fn detect_lang(path: &Path) -> Option<Lang> {
-    match path.extension()?.to_str()? {
+    lang_for_ext(path.extension()?.to_str()?)
+}
+
+fn lang_for_ext(ext: &str) -> Option<Lang> {
+    match ext {
         "go" => Some(Lang::Go),
         "ts" | "mts" => Some(Lang::TypeScript),
         "tsx" => Some(Lang::Tsx),
@@ -213,17 +233,24 @@ fn is_excluded(rel: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn parse_file(lang: Lang, rel: &str, src: &str) -> Result<(Option<String>, Vec<Symbol>), String> {
-    let mut parser = Parser::new();
-    let ts_lang = match lang {
+pub fn language_for_ext(ext: &str) -> Option<tree_sitter::Language> {
+    lang_for_ext(ext).map(language)
+}
+
+fn language(lang: Lang) -> tree_sitter::Language {
+    match lang {
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-    };
+    }
+}
+
+fn parse_file(lang: Lang, rel: &str, src: &str) -> Result<(Option<String>, Vec<Symbol>), String> {
+    let mut parser = Parser::new();
     parser
-        .set_language(&ts_lang)
+        .set_language(&language(lang))
         .map_err(|e| format!("tree-sitter language init failed for {rel}: {e}"))?;
 
     let Some(tree) = parser.parse(src, None) else {
@@ -270,13 +297,7 @@ fn first_sentence(raw: &str) -> Option<String> {
         Some(pos) if (12..=130).contains(&pos) => cleaned[..=pos].to_string(),
         _ => cleaned,
     };
-    let truncated = if sentence.chars().count() > 130 {
-        let s: String = sentence.chars().take(127).collect();
-        format!("{s}...")
-    } else {
-        sentence
-    };
-    Some(truncated)
+    Some(sentence)
 }
 
 fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symbol>) {

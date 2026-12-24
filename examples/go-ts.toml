@@ -14,6 +14,7 @@ adrs_dir = "docs/adr"
 env_file = ".env.example"
 package_json = "web/package.json"
 show_module_deps = true
+strip_dead_doc_refs = true
 
 [frontend]
 routes_file = "web/src/main.tsx"
@@ -29,6 +30,11 @@ check_anchors = true
 check_backtick_paths = true
 max_agents_lines = 80
 max_domain_agents_lines = 45
+
+[arch_lint]
+forbid_cycles = true
+# Exempt individual directed edges when a dependency is intentional.
+# allow_cycle_edges = ["web/src/api -> web/src/components"]
 
 [[arch_lint.rules]]
 name = "ui-components-no-routes"
@@ -50,11 +56,29 @@ reason = "используйте CSS-токены из web/src/theme.css"
 
 [arch_lint.file_size]
 max_lines = 600
+strict_ratchet = true
 
-# Храповик для существующих крупных файлов (новые строго <= 600, старые не растут)
+# Run repokit sync --ratchet to tighten legacy allowances.
 [arch_lint.file_size.allow_max]
 "internal/compiler/compiler.go" = 900
 
+[arch_lint.comments]
+forbid_commented_code = true
+check_doc_refs = true
+only_changed = true
+# only_changed_base = "origin/main"
+
+[arch_lint.duplicates]
+min_lines = 18
+normalize_literals = true
+similarity = 0.85
+
+[arch_lint.sql_safety]
+# Uses codemap.migrations_dir by default. All five safety rules are enabled.
+only_changed = true
+# allow_files = ["migrations/0001_*.sql"]
+
+# Review base-scoped changes with repokit impact --base origin/main --brief.
 [[impact.doc_owners]]
 paths = ["internal/api/**", "web/openapi.json"]
 docs = ["internal/api/AGENTS.md"]
