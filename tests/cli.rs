@@ -842,3 +842,6 @@ fn impact_shows_openapi_truncation_in_both_output_modes() {
         assert!(stdout.contains("... truncated"), "{stdout}");
     }
 }
+
+#[path = "wave2/cases.rs"]
+mod wave2;

@@ -6,12 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-#[derive(Debug)]
-pub struct LintIssue {
-    pub file: String,
-    pub code: &'static str,
-    pub message: String,
-}
+use crate::report::ReportIssue;
 
 const LINE_REF_ESCAPE: &str = "<!-- ref-line-ok -->";
 
@@ -19,7 +14,7 @@ pub fn collect_doc_lint_issues(
     root: &Path,
     cfg: &Config,
     index: &RepoIndex,
-) -> Result<(usize, Vec<LintIssue>), String> {
+) -> Result<(usize, Vec<ReportIssue>), String> {
     let files = collect_doc_files(root, &cfg.doc_lint.include)?;
     let line_ref_re = Regex::new(
         r"[\w./-]+\.(?:go|rs|py|tsx|ts|jsx|js|sql|json|yaml|yml|toml|sh|md):(?:\d+)(?:-\d+)?",
@@ -47,10 +42,13 @@ pub fn collect_doc_lint_issues(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let Ok(content) = fs::read_to_string(path) else {
-            issues.push(LintIssue {
+            issues.push(ReportIssue {
+                source: "doc",
+                reason: String::new(),
                 file: rel,
-                code: "read_error",
-                message: "cannot read file".to_string(),
+                rule: "read_error".into(),
+                line: 1,
+                detail: "cannot read file".to_string(),
             });
             continue;
         };
@@ -74,10 +72,13 @@ pub fn collect_doc_lint_issues(
                 continue;
             };
             if let Some(limit) = limit.filter(|&limit| line_count > limit) {
-                issues.push(LintIssue {
+                issues.push(ReportIssue {
+                    source: "doc",
+                    reason: String::new(),
                     file: name.clone(),
-                    code: "agents_bloat",
-                    message: format!(
+                    rule: "agents_bloat".into(),
+                    line: line_count,
+                    detail: format!(
                         "{label} AGENTS.md has {line_count} lines (budget: {limit}); {advice}"
                     ),
                 });
@@ -90,10 +91,13 @@ pub fn collect_doc_lint_issues(
             for anchor in anchors {
                 let normalized = anchor.split('(').next().unwrap_or(&anchor).trim();
                 if !normalized.is_empty() && !index.symbol_names.contains(normalized) {
-                    issues.push(LintIssue {
+                    issues.push(ReportIssue {
+                        source: "doc",
+                        reason: String::new(),
                         file: rel.clone(),
-                        code: "broken_anchor",
-                        message: format!(
+                        rule: "broken_anchor".into(),
+                        line: 1,
+                        detail: format!(
                             "anchor `{anchor}` not found in live tree-sitter symbol index"
                         ),
                     });
@@ -118,10 +122,13 @@ pub fn collect_doc_lint_issues(
 
             if cfg.doc_lint.forbid_line_refs && !line.contains(LINE_REF_ESCAPE) {
                 for m in line_ref_re.find_iter(line) {
-                    issues.push(LintIssue {
+                    issues.push(ReportIssue {
+                            source: "doc",
+                            reason: String::new(),
                         file: rel.clone(),
-                        code: "line_ref",
-                        message: format!(
+                        rule: "line_ref".into(),
+                        line: line_no,
+                        detail: format!(
                             "line {line_no}: `{}` — reference symbol instead of line number (escape: {LINE_REF_ESCAPE})",
                             m.as_str()
                         ),
@@ -151,10 +158,13 @@ pub fn collect_doc_lint_issues(
                     }
                     let resolved = path.parent().unwrap_or(root).join(path_part);
                     if !resolved.exists() {
-                        issues.push(LintIssue {
+                        issues.push(ReportIssue {
+                            source: "doc",
+                            reason: String::new(),
                             file: rel.clone(),
-                            code: "broken_link",
-                            message: format!(
+                            rule: "broken_link".into(),
+                            line: line_no,
+                            detail: format!(
                                 "line {line_no}: relative link `{target}` does not exist"
                             ),
                         });
@@ -170,10 +180,13 @@ pub fn collect_doc_lint_issues(
                         let exists_from_doc =
                             path.parent().is_some_and(|p| p.join(candidate).exists());
                         if !exists_from_root && !exists_from_doc {
-                            issues.push(LintIssue {
+                            issues.push(ReportIssue {
+                                source: "doc",
+                                reason: String::new(),
                                 file: rel.clone(),
-                                code: "broken_path",
-                                message: format!(
+                                rule: "broken_path".into(),
+                                line: line_no,
+                                detail: format!(
                                     "line {line_no}: path `{token}` does not exist in repo"
                                 ),
                             });
@@ -198,7 +211,7 @@ pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), 
     }
 
     for iss in &issues {
-        eprintln!("  [{}] {}: {}", iss.code, iss.file, iss.message);
+        eprintln!("  [{}] {}: {}", iss.rule, iss.file, iss.detail);
     }
     Err(format!("doc-lint found {} issue(s)", issues.len()))
 }

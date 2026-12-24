@@ -86,3 +86,31 @@ docs = ["internal/api/AGENTS.md"]
 [[impact.doc_owners]]
 paths = ["web/src/**"]
 docs = ["web/AGENTS.md"]
+
+[arch_lint.test_hygiene]
+only_changed = true
+# allow_files = ["internal/example/legacy_test.go"]
+
+[arch_lint.security]
+only_changed = true
+# Toggle a rule individually, for example forbid_default_http_client = false.
+
+[arch_lint.query_keys]
+# scan_dirs defaults to frontend.api_scan_dirs.
+# allow_keys = ["external-cache"]
+
+# Enable and adapt a dictionary rule for your project.
+# [[arch_lint.enum_sync]]
+# name = "action-labels"
+# source_openapi_enum = "ActionInput.kind"
+# target_file = "./web/src/action-labels.ts"
+# target_pattern = '''^\s*['"]([^'"]+)['"]\s*:'''
+# reason = "Provide a label for every API action."
+
+# [[arch_lint.route_guards]]
+# name = "guard-mutations"
+# files = ["internal/api/*.go"]
+# route_pattern = '''huma\.(?:Post|Put|Patch|Delete)\([^,]+,\s*"([^"]+)"'''
+# require_any = ['''\brequireFresh\s*\(''']
+# allow_routes = ["/api/auth/*"]
+# reason = "Require fresh authentication for mutations."

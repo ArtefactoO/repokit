@@ -109,20 +109,27 @@ pub fn run_audit(
     );
 
     // 3. Agent Stop hooks & CI integration
-    let has_agy_hook = fs::read_to_string(root.join(".agents/hooks.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
-    let has_claude_hook = fs::read_to_string(root.join(".claude/settings.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
-    let has_codex_hook = fs::read_to_string(root.join(".codex/hooks.json"))
-        .map(|s| s.contains("repokit"))
-        .unwrap_or(false);
+    let (missing, wrapper) = agent_hooks(root);
+    let label = if missing.is_empty() {
+        "All 3 agent Stop hooks wired (.agents, .claude, .codex)".into()
+    } else {
+        format!(
+            "Agent Stop hooks incomplete (missing: {})",
+            missing.join(", ")
+        )
+    };
     check(
-        has_agy_hook || has_claude_hook || has_codex_hook,
-        "Agent Stop hook wired (.agents/hooks.json, .claude/settings.json, or .codex/hooks.json)",
+        missing.is_empty(),
+        &label,
         "add Stop hooks running `repokit hook-stop` (or run `repokit init`)",
     );
+    if wrapper && !executable_wrapper(root) {
+        check(
+            false,
+            "Agent Stop hooks reference scripts/repokit",
+            "install scripts/repokit and make it executable",
+        );
+    }
 
     let has_ci_repokit = ci_mentions_repokit(root);
     check(
@@ -194,6 +201,9 @@ pub fn run_audit(
         ),
     );
 
+    let (unit, integration) = crate::testhygiene::pyramid(root, &cfg.codemap);
+    println!("  [INFO] Test pyramid: {unit} unit test file(s), {integration} integration/E2E test file(s)");
+
     println!("\naudit summary: {ok_count} ok, {todo_count} recommendation(s)");
     Ok(())
 }
@@ -215,4 +225,66 @@ fn ci_mentions_repokit(root: &Path) -> bool {
         }
     }
     false
+}
+
+fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
+    use serde_json::Value;
+
+    fn stop_commands(node: &Value, in_stop: bool, commands: &mut Vec<String>) {
+        match node {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    if key == "command" && in_stop {
+                        commands.extend(value.as_str().map(str::to_owned));
+                    } else {
+                        stop_commands(value, in_stop || key == "Stop", commands);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    stop_commands(value, in_stop, commands);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let repokit = regex::Regex::new(r#"(?m)(?:^|[/\s"'=])repokit(?:$|[\s"';&|])"#).unwrap();
+    let script = regex::Regex::new(r#"(?m)(?:^|[/\s"'=])scripts/repokit(?:$|[\s"';&|])"#).unwrap();
+    let mut missing = Vec::new();
+    let mut wrapper = false;
+    for (agent, path) in [
+        (".agents", ".agents/hooks.json"),
+        (".claude", ".claude/settings.json"),
+        (".codex", ".codex/hooks.json"),
+    ] {
+        let mut commands = Vec::new();
+        if let Ok(raw) = fs::read_to_string(root.join(path)) {
+            if let Ok(value) = serde_json::from_str(&raw) {
+                stop_commands(&value, false, &mut commands);
+            }
+        }
+        if !commands.iter().any(|command| repokit.is_match(command)) {
+            missing.push(agent);
+        }
+        wrapper |= commands.iter().any(|command| script.is_match(command));
+    }
+    (missing, wrapper)
+}
+
+fn executable_wrapper(root: &Path) -> bool {
+    let Ok(meta) = fs::metadata(root.join("scripts/repokit")) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    true
 }

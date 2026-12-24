@@ -40,3 +40,20 @@ strict_ratchet = true
 check_doc_refs = true
 forbid_commented_code = true
 only_changed = true
+
+[arch_lint.test_hygiene]
+only_changed = true
+
+[arch_lint.security]
+only_changed = true
+
+[arch_lint.query_keys]
+# Defaults to frontend.api_scan_dirs.
+
+# Enable and adapt the route rule for your FastAPI application.
+# [[arch_lint.route_guards]]
+# name = "admin-writes"
+# files = ["services/api/app/admin/**/*.py"]
+# route_pattern = '''@router\.(?:post|put|patch|delete)\(\s*"([^"]+)"'''
+# require_any = ['''Depends\(\s*require_admin\b''']
+# reason = "Require admin authorization for writes."

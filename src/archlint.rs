@@ -22,18 +22,8 @@ pub fn collect_arch_violations(
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
     base: Option<&str>,
+    frontend_dirs: &[String],
 ) -> Result<Vec<ArchViolation>, String> {
-    if cfg.rules.is_empty()
-        && cfg.file_size.is_none()
-        && cfg.comments.is_none()
-        && !cfg.forbid_cycles
-        && cfg.env_sync.is_none()
-        && cfg.duplicates.is_none()
-        && cfg.sql_safety.is_none()
-    {
-        return Ok(Vec::new());
-    }
-
     let mut violations = Vec::new();
 
     for rule in &cfg.rules {
@@ -190,20 +180,25 @@ pub fn collect_arch_violations(
         .as_ref()
         .and_then(|c| c.only_changed_base.as_deref()));
     let sql_changed = cfg.sql_safety.as_ref().is_some_and(|s| s.only_changed);
-    let changes = (comments_changed || sql_changed)
-        .then(|| {
-            Changes::collect(
-                root,
-                if comments_changed {
-                    comments_base
-                } else {
-                    base
-                },
-            )
-        })
+    let hygiene_changed = cfg
+        .test_hygiene
+        .as_ref()
+        .is_some_and(|h| h.forbid_fixed_sleep && h.only_changed);
+    let security_changed = cfg.security.as_ref().is_some_and(|s| s.only_changed);
+    let changes = (sql_changed
+        || hygiene_changed
+        || security_changed
+        || (comments_changed && comments_base == base))
+        .then(|| Changes::collect(root, base))
         .transpose()?;
     if let Some(c_cfg) = &cfg.comments {
-        let selected = changes.as_ref().filter(|_| comments_changed);
+        let separate = (comments_changed && comments_base != base)
+            .then(|| Changes::collect(root, comments_base))
+            .transpose()?;
+        let selected = separate
+            .as_ref()
+            .or(changes.as_ref())
+            .filter(|_| comments_changed);
         violations.extend(crate::commentlint::check_comments(
             root,
             c_cfg,
@@ -212,15 +207,34 @@ pub fn collect_arch_violations(
         )?);
     }
     if let Some(s_cfg) = &cfg.sql_safety {
-        let separate = (sql_changed && comments_changed && comments_base != base)
-            .then(|| Changes::collect(root, base))
-            .transpose()?;
-        let selected = separate
-            .as_ref()
-            .or(changes.as_ref())
-            .filter(|_| sql_changed);
-        violations.extend(crate::sqlsafety::check(root, s_cfg, codemap_cfg, selected)?);
+        violations.extend(crate::sqlsafety::check(
+            root,
+            s_cfg,
+            codemap_cfg,
+            changes.as_ref().filter(|_| sql_changed),
+        )?);
     }
+    if let Some(h_cfg) = &cfg.test_hygiene {
+        violations.extend(crate::testhygiene::check(
+            root,
+            codemap_cfg,
+            h_cfg,
+            changes.as_ref().filter(|_| hygiene_changed),
+        )?);
+    }
+    if let Some(s_cfg) = &cfg.security {
+        violations.extend(crate::seclint::check(
+            root,
+            codemap_cfg,
+            s_cfg,
+            changes.as_ref().filter(|_| security_changed),
+        )?);
+    }
+    if let Some(q_cfg) = &cfg.query_keys {
+        violations.extend(crate::querykeys::check(root, q_cfg, frontend_dirs)?);
+    }
+    violations.extend(crate::enumsync::check(root, codemap_cfg, &cfg.enum_sync)?);
+    violations.extend(crate::routeguards::check(root, &cfg.route_guards)?);
 
     if cfg.forbid_cycles {
         for cyc in deps.find_cycles(cfg)? {
@@ -251,6 +265,7 @@ pub fn run_arch_lint(
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
     base: Option<&str>,
+    frontend_dirs: &[String],
 ) -> Result<(), String> {
     if cfg.rules.is_empty()
         && cfg.file_size.is_none()
@@ -259,12 +274,17 @@ pub fn run_arch_lint(
         && cfg.env_sync.is_none()
         && cfg.duplicates.is_none()
         && cfg.sql_safety.is_none()
+        && cfg.test_hygiene.is_none()
+        && cfg.security.is_none()
+        && cfg.query_keys.is_none()
+        && cfg.enum_sync.is_empty()
+        && cfg.route_guards.is_empty()
     {
         println!("arch-lint: no rules configured ✓");
         return Ok(());
     }
 
-    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base)?;
+    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base, frontend_dirs)?;
     if violations.is_empty() {
         let mut extras = Vec::new();
         if let Some(f) = &cfg.file_size {
@@ -284,6 +304,17 @@ pub fn run_arch_lint(
         }
         if cfg.sql_safety.is_some() {
             extras.push("sql-safety".into());
+        }
+        for (enabled, label) in [
+            (cfg.test_hygiene.is_some(), "test-hygiene"),
+            (cfg.security.is_some(), "security"),
+            (cfg.query_keys.is_some(), "query-keys"),
+            (!cfg.enum_sync.is_empty(), "enum-sync"),
+            (!cfg.route_guards.is_empty(), "route-guards"),
+        ] {
+            if enabled {
+                extras.push(label.into());
+            }
         }
         let suffix = if extras.is_empty() {
             String::new()
@@ -382,7 +413,8 @@ mod tests {
             env_sync: None,
             ..Default::default()
         };
-        let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps, None).unwrap_err();
+        let err =
+            run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps, None, &[]).unwrap_err();
         assert!(err.contains("1 violation"));
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -417,7 +449,7 @@ mod tests {
             include_dirs: vec!["src".into()],
             ..Default::default()
         };
-        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default(), None).unwrap_err();
+        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default(), None, &[]).unwrap_err();
         assert!(err.contains("1 violation"), "unexpected: {err}");
         let _ = fs::remove_dir_all(&tmp);
     }

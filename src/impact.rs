@@ -4,8 +4,153 @@ use crate::docrefs::DocRefs;
 use crate::frontend::extract_api_consumers;
 use crate::gitdiff::Changes;
 use globset::{Glob, GlobSetBuilder};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum AffectedFormat {
+    #[default]
+    Raw,
+    Go,
+    Vitest,
+    Pytest,
+}
+
+pub fn run_affected(
+    root: &Path,
+    cfg: &Config,
+    index: &crate::indexer::RepoIndex,
+    deps: &DepGraph,
+    base: Option<&str>,
+    format: AffectedFormat,
+) -> Result<(), String> {
+    let changes = Changes::collect(root, base)?;
+    let mut modules: BTreeMap<_, _> = index
+        .modules
+        .iter()
+        .map(|(dir, info)| (dir.clone(), info.langs.clone()))
+        .collect();
+    // A package can consist entirely of tests or JavaScript files, which the
+    // codemap does not necessarily index.
+    for file in crate::sources::files(root, &cfg.codemap.include_dirs) {
+        let lang = match crate::sources::extension(&file) {
+            "go" => "go",
+            "ts" | "tsx" | "mts" | "js" | "jsx" => "ts",
+            "py" => "py",
+            "rs" => "rs",
+            _ => continue,
+        };
+        let parent = Path::new(&file)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("");
+        modules
+            .entry(crate::gitdiff::repo_path(parent).into())
+            .or_default()
+            .insert(lang.into());
+    }
+    let manifests = cfg
+        .codemap
+        .package_json
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once("package.json"))
+        .filter(|file| root.join(file).is_file() || changes.files.contains(*file));
+    let packages: BTreeSet<_> = manifests.collect();
+    let mut seeds = BTreeSet::new();
+    for file in &changes.files {
+        let parent = Path::new(file)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("");
+        let dir = crate::gitdiff::repo_path(parent);
+        if (is_source(file) || matches!(crate::sources::extension(file), "js" | "jsx"))
+            && modules.contains_key(dir)
+        {
+            seeds.insert(dir.to_owned());
+        }
+        if packages.contains(file.as_str()) {
+            seeds.insert(dir.into());
+            modules.entry(dir.into()).or_default().insert("ts".into());
+        }
+    }
+
+    let downstream = deps.transitive_dependents(&seeds);
+    for module in seeds.union(&downstream) {
+        let Some(langs) = modules.get(module) else {
+            continue;
+        };
+        match format {
+            AffectedFormat::Raw => println!("{module}"),
+            AffectedFormat::Go if langs.contains("go") => {
+                if module == "." {
+                    println!(".");
+                } else {
+                    println!("./{module}");
+                }
+            }
+            AffectedFormat::Vitest if langs.contains("ts") => println!("{module}"),
+            AffectedFormat::Pytest if langs.contains("py") => println!("{module}"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn is_test_path(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    crate::testhygiene::is_test(file)
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || file
+            .split('/')
+            .any(|part| matches!(part, "tests" | "__tests__" | "e2e"))
+}
+
+fn coverage_signal(cfg: &Config, files: &BTreeSet<String>) -> Result<bool, String> {
+    if files.iter().any(|file| is_test_path(file)) {
+        return Ok(false);
+    }
+    let extra = crate::archlint::build_globset(&cfg.impact.security_paths)?;
+    Ok(files.iter().any(|file| {
+        cfg.codemap.openapi.as_deref() == Some(file)
+            || cfg
+                .codemap
+                .migrations_dir
+                .iter()
+                .chain(
+                    cfg.arch_lint
+                        .sql_safety
+                        .iter()
+                        .filter_map(|sql| sql.migrations_dir.as_ref()),
+                )
+                .any(|dir| crate::sql::is_migration(file, dir))
+            || extra.is_match(file)
+            || security_path(file)
+    }))
+}
+
+fn security_path(file: &str) -> bool {
+    file.split('/').any(|part| {
+        let stem = part.split('.').next().unwrap_or(part);
+        part == ".env"
+            || part.starts_with(".env.")
+            || matches!(part, "CODEOWNERS" | "SECURITY.md")
+            || stem.split(['-', '_']).any(|token| {
+                matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "auth"
+                        | "authz"
+                        | "authn"
+                        | "security"
+                        | "secrets"
+                        | "credentials"
+                        | "rbac"
+                        | "tls"
+                )
+            })
+    })
+}
 
 pub fn run_impact(
     root: &Path,
@@ -89,6 +234,7 @@ pub fn run_impact(
         &cfg.codemap,
         &changed_files,
         changes.baseline.as_deref(),
+        brief,
     )?;
     if brief {
         for file in changed_files.iter().chain(downstream.iter()) {
@@ -113,6 +259,9 @@ pub fn run_impact(
         list("Changed modules", &changed_modules, 20);
         list("Transitive blast radius", &downstream, 20);
         print_contracts(&contracts, true);
+        if coverage_signal(cfg, &changed_files)? {
+            println!("\n### Test Coverage Signal\n\nContract or security-sensitive files changed with no test files in the diff.");
+        }
         let mut critical = BTreeSet::new();
         if let Some(size) = &cfg.arch_lint.file_size {
             for file in &changed_files {

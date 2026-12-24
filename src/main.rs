@@ -10,6 +10,7 @@ mod doclint;
 mod docrefs;
 mod doctor;
 mod duplint;
+mod enumsync;
 mod envsync;
 mod extractors;
 mod frontend;
@@ -19,9 +20,15 @@ mod impact;
 mod indexer;
 mod init;
 mod openapidiff;
+mod querykeys;
 mod ratchet;
+mod report;
+mod routeguards;
+mod seclint;
+mod sources;
 mod sql;
 mod sqlsafety;
+mod testhygiene;
 
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -49,6 +56,14 @@ struct ChangedBase {
     base: Option<String>,
 }
 
+#[derive(Args)]
+struct CheckOptions {
+    #[command(flatten)]
+    changed: ChangedBase,
+    #[command(flatten)]
+    report: report::Options,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Auto-detect stack and bootstrap .repokit.toml, AGENTS.md, hooks, and CODEMAP.md
@@ -67,15 +82,15 @@ enum Commands {
         output: Option<String>,
     },
     /// Validate documentation links, line-ref rules, AGENTS.md budgets, and live code anchors
-    DocLint,
+    DocLint(report::Options),
     /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
-    ArchLint(ChangedBase),
+    ArchLint(CheckOptions),
     /// Run all CI checks in one shot: codemap --check + doc-lint + arch-lint
-    Check(ChangedBase),
+    Check(CheckOptions),
     /// Regenerate CODEMAP.md and immediately run doc-lint + arch-lint
     Sync {
         #[command(flatten)]
-        changed: ChangedBase,
+        options: CheckOptions,
         /// Tighten per-file size allowances before regenerating CODEMAP.md
         #[arg(long)]
         ratchet: bool,
@@ -116,6 +131,12 @@ enum Commands {
         /// Render a Markdown review brief with contract changes
         #[arg(long)]
         brief: bool,
+        /// Print only affected test target paths
+        #[arg(long, conflicts_with = "brief")]
+        affected: bool,
+        /// Select the language and path syntax for affected test targets
+        #[arg(long, value_enum, requires = "affected")]
+        affected_format: Option<impact::AffectedFormat>,
     },
     /// Search exported and top-level symbols in the live tree-sitter index
     Symbols {
@@ -182,34 +203,51 @@ fn run(cli: Cli) -> Result<(), String> {
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             codemap::run_codemap(&root, &cfg, &index, &dep_graph, output.as_deref(), check)
         }
-        Commands::DocLint => {
+        Commands::DocLint(options) => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
-            doclint::run_doc_lint(&root, &cfg, &index)
+            if options.legacy() {
+                doclint::run_doc_lint(&root, &cfg, &index)
+            } else {
+                let (count, issues) = doclint::collect_doc_lint_issues(&root, &cfg, &index)?;
+                let status = format!(
+                    "doc-lint: {count} doc(s) checked (symbols indexed: {})",
+                    index.symbol_names.len()
+                );
+                options.emit("doc-lint", &issues, &[status])
+            }
         }
-        Commands::ArchLint(changed) => {
+        Commands::ArchLint(options) => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            archlint::run_arch_lint(
-                &root,
-                &cfg.arch_lint,
-                &cfg.codemap,
-                &dep_graph,
-                changed.base.as_deref(),
-            )
+            let base = options.changed.base.as_deref();
+            if options.report.legacy() {
+                archlint::run_arch_lint(
+                    &root,
+                    &cfg.arch_lint,
+                    &cfg.codemap,
+                    &dep_graph,
+                    base,
+                    &cfg.frontend.api_scan_dirs,
+                )
+            } else {
+                let issues = arch_issues(&root, &cfg, &dep_graph, base)?;
+                let status = format!("arch-lint: {} violation(s)", issues.len());
+                options.report.emit("arch-lint", &issues, &[status])
+            }
         }
-        Commands::Check(changed) => run_checks(&root, &cfg, changed.base.as_deref(), true),
-        Commands::Sync { changed, ratchet } => {
+        Commands::Check(options) => run_checks(&root, &cfg, &options, true),
+        Commands::Sync { options, ratchet } => {
             if ratchet {
-                ratchet::run(&root, &cfg_path, &cfg, false)?;
+                ratchet::run(&root, &cfg_path, &cfg, false, !options.report.legacy())?;
             }
             let cfg = if ratchet {
                 config::load_config(&cfg_path)?
             } else {
                 cfg
             };
-            run_checks(&root, &cfg, changed.base.as_deref(), false)
+            run_checks(&root, &cfg, &options, false)
         }
-        Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check),
+        Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check, false),
         Commands::MergeCodemap {
             base: _,
             ours: _,
@@ -221,9 +259,24 @@ fn run(cli: Cli) -> Result<(), String> {
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
             audit::run_audit(&root, &cfg, &index, &dep_graph)
         }
-        Commands::Impact { base, brief } => {
+        Commands::Impact {
+            base,
+            brief,
+            affected,
+            affected_format,
+        } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            if affected {
+                return impact::run_affected(
+                    &root,
+                    &cfg,
+                    &index,
+                    &dep_graph,
+                    base.as_deref(),
+                    affected_format.unwrap_or_default(),
+                );
+            }
             let known: std::collections::BTreeSet<String> = index.modules.keys().cloned().collect();
             impact::run_impact(&root, &cfg, &known, &dep_graph, base.as_deref(), brief)
         }
@@ -274,11 +327,31 @@ fn run(cli: Cli) -> Result<(), String> {
 fn run_checks(
     root: &std::path::Path,
     cfg: &config::Config,
-    base: Option<&str>,
+    options: &CheckOptions,
     check: bool,
 ) -> Result<(), String> {
     let index = indexer::build_index(root, &cfg.codemap)?;
     let deps = deps::build_dep_graph(root, &cfg.codemap, &index)?;
+    let base = options.changed.base.as_deref();
+    let command = if check { "check" } else { "sync" };
+    if !options.report.legacy() {
+        let mut issues = Vec::new();
+        let mut statuses = Vec::new();
+        match codemap::codemap_status(root, cfg, &index, &deps, None, check)? {
+            Ok(status) => statuses.push(status),
+            Err(issue) => issues.push(issue),
+        }
+        let (count, docs) = doclint::collect_doc_lint_issues(root, cfg, &index)?;
+        statuses.push(format!(
+            "doc-lint: {count} doc(s) checked (symbols indexed: {})",
+            index.symbol_names.len()
+        ));
+        issues.extend(docs);
+        let arch = arch_issues(root, cfg, &deps, base)?;
+        statuses.push(format!("arch-lint: {} violation(s)", arch.len()));
+        issues.extend(arch);
+        return options.report.emit(command, &issues, &statuses);
+    }
     let codemap = codemap::run_codemap(root, cfg, &index, &deps, None, check);
     if !check && codemap.is_err() {
         return codemap;
@@ -293,13 +366,38 @@ fn run_checks(
         eprintln!("repokit: {error}");
         failed.push("doc-lint");
     }
-    if let Err(error) = archlint::run_arch_lint(root, &cfg.arch_lint, &cfg.codemap, &deps, base) {
+    if let Err(error) = archlint::run_arch_lint(
+        root,
+        &cfg.arch_lint,
+        &cfg.codemap,
+        &deps,
+        base,
+        &cfg.frontend.api_scan_dirs,
+    ) {
         eprintln!("repokit: {error}");
         failed.push("arch-lint");
     }
     if failed.is_empty() {
         return Ok(());
     }
-    let command = if check { "check" } else { "sync" };
     Err(format!("{command} failed: {}", failed.join(", ")))
+}
+
+fn arch_issues(
+    root: &std::path::Path,
+    cfg: &config::Config,
+    deps: &deps::DepGraph,
+    base: Option<&str>,
+) -> Result<Vec<report::ReportIssue>, String> {
+    Ok(archlint::collect_arch_violations(
+        root,
+        &cfg.arch_lint,
+        &cfg.codemap,
+        deps,
+        base,
+        &cfg.frontend.api_scan_dirs,
+    )?
+    .into_iter()
+    .map(report::ReportIssue::from)
+    .collect())
 }

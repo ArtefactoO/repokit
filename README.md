@@ -27,11 +27,18 @@ chmod +x scripts/repokit
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
 | `repokit arch-lint [--base <ref>]` | Run the configured architectural checks. |
 | `repokit ratchet [--check]` | Tighten file-size allowances. With `--check`, report possible reductions and exit nonzero without writing. |
-| `repokit audit` | Report gaps in agent guides, hooks, CI and architectural coverage. |
+| `repokit audit` | Report gaps in agent guides, hooks, CI and architectural coverage, and show the test pyramid. |
 | `repokit impact --base origin/main [--brief]` | Show changed modules, transitive dependents, frontend API consumers and contract changes. Use `--brief` for a Markdown review brief with size-critical files and required reading. |
+| `repokit impact [--base <ref>] --affected [--affected-format raw|go|vitest|pytest]` | Print sorted test target paths, one per line. |
 | `repokit merge-codemap <base> <ours> <theirs> [output]` | Accept identical maps during a Git merge. With an explicit output path, regenerate a map from the current source tree. |
 | `repokit symbols <query>` | Search symbols in the source index. |
 | `repokit doctor` | Check configured developer tools. |
+
+## Reports
+
+`check`, `doc-lint`, `arch-lint` and `sync` accept `--format text|json|github|gitlab`. The default is the human-readable `text` output. JSON returns `ok`, `count` and `issues`. GitHub mode emits Actions error annotations, and GitLab mode emits a Code Quality JSON array with stable fingerprints. Violations cause a nonzero exit in every format.
+
+Use `--report-out <path>` to atomically replace a report file and print a short summary to standard output. Without that option, machine-readable reports go to standard output.
 
 ## Check configuration
 
@@ -49,7 +56,17 @@ chmod +x scripts/repokit
 
 **SQL migrations.** Enable `[arch_lint.sql_safety]` to check PostgreSQL migrations through the Goose Up section. `migrations_dir` falls back to `codemap.migrations_dir`. The table enables all five rules by default. Toggle rules with `forbid_not_null_without_default`, `forbid_drop_table`, `forbid_drop_column`, `forbid_index_without_concurrently` and `forbid_alter_column_type`. A regular index is permitted after its table has been created in the same migration. Use `allow_files` for legacy migration globs or `-- sql-ok` on a statement's line or immediately above it for a specific exception.
 
-For comments and SQL, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. SQL checks run on the full Up section of each changed migration. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
+**Test speed.** Enable `[arch_lint.test_hygiene]` to flag fixed waits in Go, JavaScript/TypeScript, Python and Rust test files under `codemap.include_dirs`. Test files are scanned even when excluded from the codemap. Zero-duration yields are allowed. Set `forbid_fixed_sleep = false` to disable the rule, or use `allow_files` globs and `test-ok` or `arch-ok` comments to exempt intentional waits. Audit counts unit and integration/E2E files using their paths and markers such as `playwright` or `TEST_DATABASE_URL`.
+
+**Security.** Enable `[arch_lint.security]` to check non-test source files. Its six rules default to enabled and can be toggled with `forbid_secrets`, `forbid_insecure_tls`, `forbid_default_http_client`, `forbid_unsafe_dom`, `forbid_unsafe_python` and `forbid_sql_concat`. Diagnostics omit matched secret values. Use `allow_files` globs or `sec-ok` and `arch-ok` comments for reviewed exceptions.
+
+**React Query.** `[arch_lint.query_keys]` matches literal root keys used by cache operations against literal `queryKey` definitions in TypeScript. `scan_dirs` defaults to `frontend.api_scan_dirs` when omitted or empty. Use `allow_keys` for keys defined outside the scanned sources, `allow_files` for path globs, or a `query-ok` or `arch-ok` comment for a local exception.
+
+**Enum and dictionary sync.** For each `[[arch_lint.enum_sync]]` rule, give it a `name` and choose either `source_files` globs with a `source_pattern` regex, or `source_openapi_enum = "SchemaName.propertyName"` from `codemap.openapi`. Set `target_file` and `target_pattern`. Both regexes use group 1 for the key. Optional `ignore` lists exempt source keys, and `reason` appears in diagnostics.
+
+**Route guards.** Each `[[arch_lint.route_guards]]` rule provides a `name`, `files` globs, a `route_pattern` regex with the route in group 1, and `require_any` patterns. The check looks for at least one guard within the registration or handler, including a named handler in the same file when it can resolve it. Set `window_lines` to change the default 50-line limit. Use `allow_routes` globs or a `guard-ok` or `arch-ok` comment on the registration to exempt a route. See the [Go](examples/go-ts.toml) and [FastAPI](examples/python-tsx.toml) examples.
+
+For comments, SQL, test hygiene and security, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. SQL, test hygiene and security scan the relevant contents of each changed file. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
 
 ## CODEMAP.md merge driver
 
@@ -71,7 +88,20 @@ The three-argument Git driver accepts identical input maps. When the maps differ
 ./scripts/repokit impact --base origin/main --brief
 ```
 
-The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, files at 85% of their line budget within the configured source directories or with an explicit allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and newly required request fields carry a `BREAKING` marker. Newly required response-only fields are marked `[response]`. OpenAPI output is capped at 200 findings. A truncated section ends with `... truncated`. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
+The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, dependency changes from Go, npm, Cargo and Python manifests, files at 85% of their line budget within the configured source directories or with an explicit allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and newly required request fields carry a `BREAKING` marker. Newly required response-only fields are marked `[response]`. OpenAPI output is capped at 200 findings. A truncated section ends with `... truncated`. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
+
+The brief adds an informational coverage signal when OpenAPI, migrations or security-sensitive paths change and the diff contains no test files. Use `impact.security_paths` to add repository-specific security globs.
+
+Use `--affected` to get only changed modules and their transitive dependents. The default `raw` format prints all affected module paths. `go` prints Go package paths prefixed with `./` (or `.` for the root), `vitest` selects JavaScript/TypeScript paths and `pytest` selects Python paths. The command succeeds with empty output if there are no matching targets.
+
+```sh
+targets=$(./scripts/repokit impact --base origin/main --affected --affected-format go)
+if [ -n "$targets" ]; then
+  printf '%s\n' "$targets" | while IFS= read -r target; do
+    go test "$target" || exit
+  done
+fi
+```
 
 ## CI integration
 
@@ -84,7 +114,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
-      - run: ./scripts/repokit check
+      - run: ./scripts/repokit check --format github
 ```
 
 ### GitLab CI
@@ -94,14 +124,18 @@ repokit:
   image: alpine:3.21
   script:
     - apk add --no-cache curl tar
-    - ./scripts/repokit check
+    - ./scripts/repokit check --format gitlab --report-out gl-code-quality-report.json
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-code-quality-report.json
 ```
 
 For a base-scoped check in CI, fetch the base ref and enough history to compute its merge base with HEAD.
 
 ## Agent integration
 
-`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh CODEMAP.md and run doc-lint and arch-lint when the worktree has changed.
+`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh CODEMAP.md and run doc-lint and arch-lint when the worktree has changed. Audit lists missing Stop hooks and checks that any referenced repository wrapper is present and executable on Unix.
 
 Add these pointers to your repository's `AGENTS.md`:
 
