@@ -121,8 +121,7 @@ fn zero_rust_duration(node: tree_sitter::Node<'_>, code: &str) -> bool {
     static CONSTRUCTOR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^(?:\w+\s*::\s*)*Duration\s*::\s*from_(?:secs|millis)$").unwrap()
     });
-    static INTEGER: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"^0_*(?:u64)?$").unwrap());
+    let node = sources::unparenthesized(node);
     match node.kind() {
         "scoped_identifier" => ZERO.is_match(&code[node.byte_range()]),
         "call_expression" => {
@@ -133,17 +132,26 @@ fn zero_rust_duration(node: tree_sitter::Node<'_>, code: &str) -> bool {
                 return false;
             };
             let args = sources::children(args);
-            matches!(args.as_slice(), [arg] if arg.kind() == "integer_literal" && INTEGER.is_match(&code[arg.byte_range()]))
-                && CONSTRUCTOR.is_match(&code[function.byte_range()])
+            matches!(args.as_slice(), [arg] if {
+                let arg = sources::unparenthesized(*arg);
+                arg.kind() == "integer_literal" && zero_rust_integer(&code[arg.byte_range()])
+            }) && CONSTRUCTOR.is_match(&code[function.byte_range()])
         }
         _ => false,
     }
 }
 
+fn zero_rust_integer(text: &str) -> bool {
+    static INTEGER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^(?:0[box]_*)?0[0_]*(?:u64)?$").unwrap());
+    INTEGER.is_match(text)
+}
+
 fn positive_js_number(mut node: tree_sitter::Node<'_>, text: &str) -> bool {
+    node = sources::unparenthesized(node);
     if node.kind() == "unary_expression" && text[node.byte_range()].starts_with('+') {
         if let Some(argument) = node.child_by_field_name("argument") {
-            node = argument;
+            node = sources::unparenthesized(argument);
         }
     }
     if node.kind() != "number" {

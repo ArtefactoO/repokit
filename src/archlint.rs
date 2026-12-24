@@ -84,19 +84,34 @@ pub fn collect_arch_violations(
                     let Ok(src) = fs::read_to_string(entry.path()) else {
                         continue;
                     };
-                    for (idx, line) in src.lines().enumerate() {
+                    let secrets = crate::seclint::secret_ranges(&src);
+                    let mut offset = 0;
+                    for (idx, raw_line) in src.split_inclusive('\n').enumerate() {
+                        let start = offset;
+                        offset += raw_line.len();
+                        let line = raw_line
+                            .strip_suffix('\n')
+                            .map_or(raw_line, |line| line.strip_suffix('\r').unwrap_or(line));
                         if line.contains("arch-ok") {
                             continue;
                         }
                         if let Some(m) = re.find(line) {
+                            let absolute = start + m.start()..start + m.end();
+                            let next =
+                                secrets.partition_point(|secret| secret.end <= absolute.start);
+                            let sensitive = secrets
+                                .get(next)
+                                .is_some_and(|secret| secret.start < absolute.end);
+                            let excerpt = if sensitive {
+                                "[REDACTED_SECRET]"
+                            } else {
+                                m.as_str()
+                            };
                             violations.push(ArchViolation {
                                 rule: rule.name.clone(),
                                 file: rel.clone(),
                                 line: idx + 1,
-                                detail: format!(
-                                    "forbidden pattern `{}`",
-                                    crate::seclint::redact_secrets(m.as_str())
-                                ),
+                                detail: format!("forbidden pattern `{excerpt}`"),
                                 reason: rule.reason.clone(),
                             });
                         }

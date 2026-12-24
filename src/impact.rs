@@ -37,37 +37,35 @@ pub fn run_affected(
             .or_default()
             .insert(affected_language(file).unwrap());
     }
-    let mut deps = crate::deps::affected_graph(root, &files, &cfg.codemap, None)?;
+    let mut deps = crate::deps::affected_graph(root, &files, &cfg.codemap, |file| {
+        std::fs::read_to_string(root.join(file)).ok()
+    })?;
+    let dirs = crate::sources::include_paths(root, &cfg.codemap.include_dirs);
+    let in_scope = |file: &str| {
+        let path = Path::new(file);
+        affected_language(file).is_some()
+            && crate::sources::included(path)
+            && dirs.iter().any(|dir| path.starts_with(dir))
+    };
     let mut original_files = BTreeSet::new();
     if let Some(baseline) = changes.baseline.as_deref().filter(|_| {
         changes
             .files
             .iter()
-            .any(|file| affected_language(file).is_some() && !root.join(file).is_file())
+            .any(|file| in_scope(file) && !root.join(file).is_file())
     }) {
-        let dirs: Vec<_> = cfg
-            .codemap
-            .include_dirs
-            .iter()
-            .filter_map(|dir| {
-                let path = crate::deps::normalize_path(&root.join(dir));
-                let rel = path.strip_prefix(root).ok()?;
-                crate::sources::included(rel).then_some(rel.to_path_buf())
-            })
-            .collect();
-        let tree = crate::gitdiff::git(root, &["ls-tree", "-r", "-z", "--name-only", baseline])?;
+        let entries = baseline_blobs(root, baseline, in_scope)?;
         original_files.extend(
-            String::from_utf8_lossy(&tree)
-                .split_terminator('\0')
-                .filter(|file| {
-                    affected_language(file).is_some()
-                        && crate::sources::included(Path::new(file))
-                        && dirs.iter().any(|dir| Path::new(file).starts_with(dir))
-                })
-                .map(str::to_owned),
+            entries
+                .keys()
+                .filter(|file| file.as_str() != "go.mod")
+                .cloned(),
         );
-        let original =
-            crate::deps::affected_graph(root, &original_files, &cfg.codemap, Some(baseline))?;
+        let blobs =
+            crate::gitdiff::read_blobs(root, &entries.values().map(String::as_str).collect())?;
+        let original = crate::deps::affected_graph(root, &original_files, &cfg.codemap, |file| {
+            entries.get(file).and_then(|oid| blobs.get(oid)).cloned()
+        })?;
         for (target, dependents) in original.reverse_deps {
             deps.reverse_deps
                 .entry(target)
@@ -121,6 +119,33 @@ pub fn run_affected(
         }
     }
     Ok(())
+}
+
+fn baseline_blobs(
+    root: &Path,
+    baseline: &str,
+    in_scope: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, String> {
+    let tree = crate::gitdiff::git(root, &["ls-tree", "-r", "-z", baseline])?;
+    let mut entries = BTreeMap::new();
+    for record in tree
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let record = String::from_utf8_lossy(record);
+        let (meta, file) = record.split_once('\t').ok_or("invalid git ls-tree entry")?;
+        if file != "go.mod" && !in_scope(file) {
+            continue;
+        }
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next();
+        let kind = fields.next();
+        if matches!(mode, Some("100644" | "100755")) && kind == Some("blob") {
+            let id = fields.next().ok_or("missing git ls-tree blob ID")?;
+            entries.insert(file.to_owned(), id.to_owned());
+        }
+    }
+    Ok(entries)
 }
 
 fn affected_language(file: &str) -> Option<&'static str> {

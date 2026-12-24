@@ -98,9 +98,7 @@ pub fn check(
                 }
             }
         }
-        for pair in
-            descendants(root).filter(|node| node.kind() == "pair" && !filters.contains(&node.id()))
-        {
+        for pair in descendants(root).filter(|node| !filters.contains(&node.id())) {
             if let Some(key) =
                 query_value(pair, text).and_then(|value| resolve(value, &bindings, text))
             {
@@ -123,10 +121,17 @@ pub fn check(
 }
 
 fn query_value<'tree>(pair: Node<'tree>, text: &str) -> Option<Node<'tree>> {
-    let key = pair.child_by_field_name("key")?;
-    (pair.kind() == "pair" && text[key.byte_range()].trim_matches(['\'', '"']) == "queryKey")
-        .then(|| pair.child_by_field_name("value"))
-        .flatten()
+    match pair.kind() {
+        "shorthand_property_identifier" if &text[pair.byte_range()] == "queryKey" => Some(pair),
+        "pair" => {
+            let key = pair.child_by_field_name("key")?;
+            if text[key.byte_range()].trim_matches(['\'', '"']) == "queryKey" {
+                return pair.child_by_field_name("value");
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn lexical_scope(node: Node<'_>) -> bool {
@@ -141,10 +146,7 @@ type Bindings<'a> = BTreeMap<usize, BTreeMap<&'a str, Option<&'a str>>>;
 fn bindings<'a>(root: Node<'_>, text: &'a str) -> Bindings<'a> {
     let mut bindings = Bindings::new();
     for node in descendants(root).filter(|node| node.kind() == "variable_declarator") {
-        let Some(name) = node
-            .child_by_field_name("name")
-            .filter(|name| name.kind() == "identifier")
-        else {
+        let Some(pattern) = node.child_by_field_name("name") else {
             continue;
         };
         let Some(declaration) = node.parent() else {
@@ -155,18 +157,37 @@ fn bindings<'a>(root: Node<'_>, text: &'a str) -> Bindings<'a> {
         else {
             continue;
         };
-        let key = if text[declaration.byte_range()].starts_with("const") {
+        let key = if pattern.kind() == "identifier"
+            && text[declaration.byte_range()].starts_with("const")
+        {
             node.child_by_field_name("value")
                 .and_then(|value| literal_array(value, text))
         } else {
             None
         };
-        bindings
-            .entry(scope.id())
-            .or_default()
-            .insert(&text[name.byte_range()], key);
+        let scope = bindings.entry(scope.id()).or_default();
+        for name in bound_names(pattern) {
+            scope.insert(&text[name.byte_range()], key);
+        }
     }
     bindings
+}
+
+fn bound_names(pattern: Node<'_>) -> Vec<Node<'_>> {
+    let mut names = Vec::new();
+    let mut pending = vec![pattern];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => names.push(node),
+            "array_pattern" | "object_pattern" | "rest_pattern" => pending.extend(children(node)),
+            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(node.child_by_field_name("left"))
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 fn literal_array<'a>(mut node: Node<'_>, text: &'a str) -> Option<&'a str> {
@@ -192,7 +213,10 @@ fn literal_array<'a>(mut node: Node<'_>, text: &'a str) -> Option<&'a str> {
 }
 
 fn resolve<'a>(expression: Node<'_>, bindings: &Bindings<'a>, text: &'a str) -> Option<&'a str> {
-    if expression.kind() != "identifier" {
+    if !matches!(
+        expression.kind(),
+        "identifier" | "shorthand_property_identifier"
+    ) {
         return literal_array(expression, text);
     }
     let name = &text[expression.byte_range()];
@@ -202,8 +226,17 @@ fn resolve<'a>(expression: Node<'_>, bindings: &Bindings<'a>, text: &'a str) -> 
         }
         let parameter = scope.child_by_field_name("parameter");
         let matches = |node: Node<'_>| {
-            let pattern = node.child_by_field_name("pattern").unwrap_or(node);
-            pattern.kind() == "identifier" && &text[pattern.byte_range()] == name
+            let pattern = if matches!(node.kind(), "required_parameter" | "optional_parameter") {
+                node.child_by_field_name("pattern")
+                    .or_else(|| node.child_by_field_name("name"))
+            } else {
+                Some(node)
+            };
+            pattern.is_some_and(|pattern| {
+                bound_names(pattern)
+                    .into_iter()
+                    .any(|binding| &text[binding.byte_range()] == name)
+            })
         };
         if parameter.is_some_and(matches)
             || scope

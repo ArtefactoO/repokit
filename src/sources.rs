@@ -16,12 +16,21 @@ pub fn included(path: &Path) -> bool {
     })
 }
 
-pub fn files(root: &Path, dirs: &[String]) -> BTreeSet<String> {
+pub fn include_paths(root: &Path, dirs: &[String]) -> Vec<std::path::PathBuf> {
     dirs.iter()
-        .map(|dir| crate::deps::normalize_path(&root.join(repo_path(dir))))
-        .filter(|dir| dir.strip_prefix(root).is_ok_and(included))
+        .filter_map(|dir| {
+            let path = crate::deps::normalize_path(&root.join(repo_path(dir)));
+            let relative = path.strip_prefix(root).ok()?;
+            included(relative).then(|| relative.to_owned())
+        })
+        .collect()
+}
+
+pub fn files(root: &Path, dirs: &[String]) -> BTreeSet<String> {
+    include_paths(root, dirs)
+        .into_iter()
         .flat_map(|dir| {
-            WalkDir::new(dir)
+            WalkDir::new(root.join(dir))
                 .into_iter()
                 .filter_entry(|entry| {
                     !HARD_SKIP_DIRS.contains(&entry.file_name().to_str().unwrap_or(""))
@@ -132,8 +141,21 @@ pub fn descendants(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 pub fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
-        .filter(|child| child.kind() != "comment")
+        .filter(|child| !is_comment(child.kind()))
         .collect()
+}
+
+fn is_comment(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+pub fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let args = children(node);
+        let [expression] = args.as_slice() else { break };
+        node = *expression;
+    }
+    node
 }
 
 pub fn enclosing_call(source: &Source, range: Range<usize>) -> Option<Node<'_>> {
@@ -153,7 +175,7 @@ fn mask_nodes(
 ) {
     let range = node.byte_range();
     match node.kind() {
-        "comment" | "line_comment" | "block_comment" => {
+        kind if is_comment(kind) => {
             blank(&mut uncommented[range.clone()]);
             blank(&mut code[range.clone()]);
             comments.push(range);

@@ -35,10 +35,28 @@ fn secret_pattern() -> &'static Regex {
     &PATTERN
 }
 
-pub fn redact_secrets(text: &str) -> String {
-    secret_pattern()
-        .replace_all(text, "[REDACTED_SECRET]")
-        .into_owned()
+pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for token in secret_pattern().find_iter(text) {
+        if ranges.last().is_some_and(|range| token.start() < range.end) {
+            continue;
+        }
+        let end = match token
+            .as_str()
+            .strip_prefix("-----BEGIN ")
+            .and_then(|label| label.strip_suffix("-----"))
+        {
+            Some(label) => {
+                let footer = format!("-----END {label}-----");
+                text[token.end()..]
+                    .find(&footer)
+                    .map_or(text.len(), |offset| token.end() + offset + footer.len())
+            }
+            None => token.end(),
+        };
+        ranges.push(token.start()..end);
+    }
+    ranges
 }
 
 struct Rule {
@@ -58,8 +76,13 @@ enum Scope {
     YamlLoader(Regex),
 }
 
+struct Finding {
+    position: usize,
+    expression: Range<usize>,
+}
+
 impl Rule {
-    fn hits(&self, text: &str, source: &Source) -> Vec<Range<usize>> {
+    fn hits(&self, text: &str, source: &Source) -> Vec<Finding> {
         if matches!(self.scope, Scope::JsTls) {
             return sources::descendants(source.tree.root_node())
                 .filter_map(|node| {
@@ -69,8 +92,10 @@ impl Rule {
                     let key = node.child_by_field_name("key")?;
                     let value = node.child_by_field_name("value")?;
                     let name = text[key.byte_range()].trim_matches(['\'', '"']);
-                    (name == "rejectUnauthorized" && value.kind() == "false")
-                        .then(|| key.byte_range())
+                    (name == "rejectUnauthorized" && value.kind() == "false").then(|| Finding {
+                        position: key.start_byte(),
+                        expression: node.byte_range(),
+                    })
                 })
                 .collect();
         }
@@ -81,73 +106,87 @@ impl Rule {
         };
         self.matcher
             .find_iter(search)
-            .filter_map(|hit| match &self.scope {
-                Scope::Raw | Scope::Code => Some(hit.range()),
-                Scope::JsTls => unreachable!(),
-                Scope::Argument(matcher) => {
-                    let opening = hit.end() - 1;
-                    let end = closing(search, opening)?;
-                    arguments(search, opening, end)
-                        .into_iter()
-                        .find(|arg| matcher.is_match(&search[arg.clone()]))
-                }
-                Scope::GoSql(formatted) => {
-                    let opening = hit.end() - 1;
-                    let end = closing(search, opening)?;
-                    let args = arguments(search, opening, end);
-                    let first = search[args.first()?.clone()].trim();
-                    let context = hit.as_str().contains("Context") || go_context(first);
-                    let query = args.get(usize::from(context))?.clone();
-                    formatted.is_match(&search[query.clone()]).then_some(query)
-                }
-                Scope::PythonSql(sql) => {
-                    let call = sources::enclosing_call(source, hit.range())?;
-                    let args = call.child_by_field_name("arguments")?;
-                    let query = sources::children(args).first().copied()?;
-                    (query.kind() == "string"
-                        && sql.is_match(&text[query.byte_range()])
-                        && sources::children(query)
-                            .iter()
-                            .any(|child| child.kind() == "interpolation"))
-                    .then(|| query.byte_range())
-                }
-                Scope::YamlLoader(allowed) => {
-                    let opening = hit.end() - 1;
-                    let end = closing(search, opening)?;
-                    let safe = arguments(search, opening, end).into_iter().enumerate().any(
-                        |(index, arg)| {
-                            let arg = search[arg].trim();
-                            let loader = arg
-                                .split_once('=')
-                                .filter(|(name, _)| name.trim() == "Loader")
-                                .map(|(_, value)| value.trim());
-                            loader
-                                .or_else(|| (index == 1).then_some(arg))
-                                .is_some_and(|loader| allowed.is_match(loader))
-                        },
-                    );
-                    (!safe).then(|| hit.range())
-                }
-            })
-            .map(|mut hit| {
-                // Anchor argument findings at the first non-whitespace byte.
-                let search = if matches!(self.scope, Scope::Raw) {
-                    text
+            .filter_map(|hit| {
+                let call = if matches!(self.scope, Scope::Raw) {
+                    None
                 } else {
-                    &source.uncommented
+                    sources::enclosing_call(source, hit.range())
                 };
-                hit.start += search[hit.clone()].len() - search[hit.clone()].trim_start().len();
-                hit
+                let location = match &self.scope {
+                    Scope::Raw | Scope::Code => Some(hit.range()),
+                    Scope::JsTls => unreachable!(),
+                    Scope::Argument(matcher) => {
+                        let opening = hit.end() - 1;
+                        let end = closing(search, opening)?;
+                        arguments(search, opening, end)
+                            .into_iter()
+                            .find(|arg| matcher.is_match(&search[arg.clone()]))
+                    }
+                    Scope::GoSql(formatted) => {
+                        let call = call?;
+                        let args = sources::children(call.child_by_field_name("arguments")?);
+                        let first = *args.first()?;
+                        let context = hit.as_str().contains("Context")
+                            || go_context(call, first, &source.uncommented);
+                        let query = args.get(usize::from(context))?.byte_range();
+                        formatted.is_match(&search[query.clone()]).then_some(query)
+                    }
+                    Scope::PythonSql(sql) => {
+                        let call = call?;
+                        let args = call.child_by_field_name("arguments")?;
+                        let query = sources::children(args).first().copied()?;
+                        (query.kind() == "string"
+                            && sql.is_match(&text[query.byte_range()])
+                            && sources::children(query)
+                                .iter()
+                                .any(|child| child.kind() == "interpolation"))
+                        .then(|| query.byte_range())
+                    }
+                    Scope::YamlLoader(allowed) => {
+                        let opening = hit.end() - 1;
+                        let end = closing(search, opening)?;
+                        let safe = arguments(search, opening, end).into_iter().enumerate().any(
+                            |(index, arg)| {
+                                let arg = search[arg].trim();
+                                let loader = arg
+                                    .split_once('=')
+                                    .filter(|(name, _)| name.trim() == "Loader")
+                                    .map(|(_, value)| value.trim());
+                                loader
+                                    .or_else(|| (index == 1).then_some(arg))
+                                    .is_some_and(|loader| allowed.is_match(loader))
+                            },
+                        );
+                        (!safe).then(|| hit.range())
+                    }
+                }?;
+                // Anchor diagnostics at the argument, but honor suppression on the outer call.
+                let position = location.start + search[location.clone()].len()
+                    - search[location.clone()].trim_start().len();
+                let expression = call.map_or(location, |node| node.byte_range());
+                Some(Finding {
+                    position,
+                    expression,
+                })
             })
             .collect()
     }
 }
 
-fn go_context(argument: &str) -> bool {
-    static CONTEXT: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+fn go_context(call: tree_sitter::Node<'_>, argument: tree_sitter::Node<'_>, text: &str) -> bool {
+    static TYPE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^context\s*\.\s*Context$").unwrap());
+    static FALLBACK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(r"^(?:(?:\w+\s*\.\s*)*(?:ctx|context|\w+Ctx|\w+Context)$|context\s*\.\s*\w+\s*\(|.*\.\s*Context\s*\()").unwrap()
     });
-    CONTEXT.is_match(argument)
+    let argument = sources::unparenthesized(argument);
+    let name = &text[argument.byte_range()];
+    if argument.kind() == "identifier" {
+        if let Some(binding) = crate::gobindings::binding_type(call, name, text) {
+            return binding.is_some_and(|ty| TYPE.is_match(ty));
+        }
+    }
+    FALLBACK.is_match(name)
 }
 
 fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
@@ -291,19 +330,13 @@ pub fn check(
         };
         for rule in rules {
             for hit in rule.hits(&text, &source) {
-                let expression = if matches!(rule.scope, Scope::Raw) {
-                    hit.clone()
-                } else {
-                    sources::enclosing_call(&source, hit.clone())
-                        .map_or_else(|| hit.clone(), |node| node.byte_range())
-                };
-                if source.escaped_at(&text, hit.start, expression, &["sec-ok", "arch-ok"]) {
+                if source.escaped_at(&text, hit.position, hit.expression, &["sec-ok", "arch-ok"]) {
                     continue;
                 }
                 violations.push(ArchViolation {
                     rule: rule.name.into(),
                     file: file.clone(),
-                    line: source.line(hit.start),
+                    line: source.line(hit.position),
                     detail: format!("{} detected", rule.name.replace('-', " ")),
                     reason: rule.reason.into(),
                 });

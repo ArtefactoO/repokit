@@ -212,9 +212,8 @@ pub fn build_dep_graph(
             matches!(
                 crate::sources::extension(file),
                 "go" | "ts" | "tsx" | "mts" | "py" | "rs"
-            )
+            ) && !excluded(file, cfg)
         }),
-        cfg,
         &known,
         module.as_deref().and_then(go_module),
         |path| fs::read_to_string(root.join(path)).ok(),
@@ -230,18 +229,18 @@ pub fn module_dir(file: &str) -> &str {
     )
 }
 
+fn excluded(file: &str, cfg: &CodemapConfig) -> bool {
+    cfg.exclude_patterns
+        .iter()
+        .any(|pattern| file.contains(pattern))
+}
+
 pub fn affected_graph(
     root: &Path,
     files: &BTreeSet<String>,
     cfg: &CodemapConfig,
-    revision: Option<&str>,
+    read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
-    let read = |file: &str| match revision {
-        Some(revision) => crate::gitdiff::git(root, &["show", &format!("{revision}:./{file}")])
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok()),
-        None => fs::read_to_string(root.join(file)).ok(),
-    };
     let known = files
         .iter()
         .map(|file| module_dir(file).to_owned())
@@ -249,8 +248,10 @@ pub fn affected_graph(
     let module = read("go.mod");
     graph_from_files(
         root,
-        files.iter().cloned(),
-        cfg,
+        files
+            .iter()
+            .filter(|file| crate::impact::is_test_path(file) || !excluded(file, cfg))
+            .cloned(),
         &known,
         module.as_deref().and_then(go_module),
         read,
@@ -260,7 +261,6 @@ pub fn affected_graph(
 fn graph_from_files(
     root: &Path,
     files: impl IntoIterator<Item = String>,
-    cfg: &CodemapConfig,
     known_modules: &BTreeSet<String>,
     go_module: Option<&str>,
     read: impl Fn(&str) -> Option<String>,
@@ -274,13 +274,6 @@ fn graph_from_files(
     let mut graph = DepGraph::default();
 
     for rel in files {
-        if cfg
-            .exclude_patterns
-            .iter()
-            .any(|pattern| rel.contains(pattern))
-        {
-            continue;
-        }
         let ext = crate::sources::extension(&rel);
         let from_mod = module_dir(&rel).to_owned();
         let Some(src) = read(&rel) else {
@@ -352,21 +345,22 @@ fn extract_go_imports(src: &str, go_module: Option<&str>, imp_re: &Regex) -> Vec
             in_import_block = true;
             continue;
         }
-        if in_import_block {
-            if t == ")" {
-                in_import_block = false;
-                continue;
-            }
-            if let Some(cap) = imp_re.captures(t) {
-                if let Some(rel) = cap[1].strip_prefix(&prefix_slash) {
-                    out.push((idx + 1, rel.to_string()));
-                }
-            }
-        } else if t.starts_with("import ") {
-            if let Some(cap) = imp_re.captures(t) {
-                if let Some(rel) = cap[1].strip_prefix(&prefix_slash) {
-                    out.push((idx + 1, rel.to_string()));
-                }
+        if in_import_block && t.starts_with(')') {
+            in_import_block = false;
+            continue;
+        }
+        if !in_import_block && !t.starts_with("import ") {
+            continue;
+        }
+        if let Some(cap) = imp_re.captures(t) {
+            let import = &cap[1];
+            let module = if import == module_prefix {
+                Some(".")
+            } else {
+                import.strip_prefix(&prefix_slash)
+            };
+            if let Some(module) = module {
+                out.push((idx + 1, module.to_owned()));
             }
         }
     }

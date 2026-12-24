@@ -15,6 +15,7 @@ mod envsync;
 mod extractors;
 mod frontend;
 mod gitdiff;
+mod gobindings;
 mod hook;
 mod impact;
 mod indexer;
