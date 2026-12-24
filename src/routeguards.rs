@@ -52,12 +52,18 @@ fn default_window() -> usize {
     50
 }
 
-pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>, String> {
+pub fn check(
+    root: &Path,
+    include_dirs: &[String],
+    rules: &[RouteGuardRule],
+) -> Result<Vec<ArchViolation>, String> {
     let mut violations = Vec::new();
     if rules.is_empty() {
         return Ok(violations);
     }
-    let files = sources::files(root, &[".".into()]);
+    let mut dirs = include_dirs.to_vec();
+    dirs.push(".".into());
+    let files = sources::files(root, &dirs);
     for rule in rules {
         let context = format!("route_guards `{}`", rule.name);
         let globs = build_globset(&rule.files)?;
@@ -79,6 +85,7 @@ pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>
                 .as_ref()
                 .map_or(text.as_str(), |source| source.code.as_str());
             let lines = sources::line_starts(&text);
+            let secrets = crate::seclint::secret_ranges(&text);
             let line_at = |offset| lines.partition_point(|start| *start <= offset);
             let limit = |offset| {
                 lines
@@ -161,7 +168,10 @@ pub fn check(root: &Path, rules: &[RouteGuardRule]) -> Result<Vec<ArchViolation>
                     rule: format!("route-guard:{}", rule.name),
                     file: file.clone(),
                     line,
-                    detail: format!("route `{}` is missing a required guard", path.as_str()),
+                    detail: format!(
+                        "route `{}` is missing a required guard",
+                        crate::seclint::redact_slice(path.as_str(), path.start(), &secrets)
+                    ),
                     reason: rule.reason.clone(),
                 });
             }

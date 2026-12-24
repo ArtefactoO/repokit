@@ -241,7 +241,11 @@ pub fn collect_arch_violations(
         violations.extend(crate::querykeys::check(root, q_cfg, frontend_dirs)?);
     }
     violations.extend(crate::enumsync::check(root, codemap_cfg, &cfg.enum_sync)?);
-    violations.extend(crate::routeguards::check(root, &cfg.route_guards)?);
+    violations.extend(crate::routeguards::check(
+        root,
+        &codemap_cfg.include_dirs,
+        &cfg.route_guards,
+    )?);
 
     if cfg.forbid_cycles {
         for cyc in deps.find_cycles(cfg)? {

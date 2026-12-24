@@ -230,6 +230,15 @@ fn graph_from_files(
     known_modules: &BTreeSet<String>,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
+    let python_dirs: BTreeSet<_> = files
+        .iter()
+        .filter(|file| file.ends_with(".py"))
+        .flat_map(|file| {
+            Path::new(module_dir(file))
+                .ancestors()
+                .map(normalized_module)
+        })
+        .collect();
     let mut go_manifests = BTreeMap::new();
     let mut graph = DepGraph::default();
 
@@ -265,7 +274,7 @@ fn graph_from_files(
                 }
                 targets
             }
-            "py" => extract_py_imports(rel, &src, &files, known_modules),
+            "py" => extract_py_imports(rel, &src, &files, &python_dirs),
             "rs" => extract_rs_imports(rel, &src, &files, known_modules),
             _ => Vec::new(),
         };
@@ -475,12 +484,17 @@ fn extract_py_imports(
     file: &str,
     src: &str,
     files: &BTreeSet<String>,
-    known_modules: &BTreeSet<String>,
+    python_dirs: &BTreeSet<String>,
 ) -> Vec<(usize, String)> {
     use crate::sources::{descendants, Source};
 
     let Some(source) = Source::parse(file, src) else {
         return Vec::new();
+    };
+    let is_package = |path: &str| {
+        python_dirs.contains(path)
+            && (files.contains(&format!("{path}/__init__.py"))
+                || !files.contains(&format!("{path}.py")))
     };
     let mut out = Vec::new();
     for node in descendants(source.tree.root_node()) {
@@ -501,7 +515,7 @@ fn extract_py_imports(
             let path = dotted.replace('.', "/");
             let level = name.len() - dotted.len();
             let matches = |candidate: &str| {
-                known_modules.contains(candidate) || files.contains(&format!("{candidate}.py"))
+                is_package(candidate) || files.contains(&format!("{candidate}.py"))
             };
             let target = if level > 0 {
                 Path::new(module_dir(file))
@@ -520,9 +534,9 @@ fn extract_py_imports(
                 local.or_else(|| {
                     let suffix = format!("/{path}");
                     let py_suffix = format!("{suffix}.py");
-                    let mut matches: BTreeSet<_> = known_modules
+                    let mut matches: BTreeSet<_> = python_dirs
                         .iter()
-                        .filter(|dir| dir.ends_with(&suffix))
+                        .filter(|dir| dir.ends_with(&suffix) && is_package(dir))
                         .cloned()
                         .collect();
                     matches.extend(
@@ -535,17 +549,13 @@ fn extract_py_imports(
                 })
             };
             if let Some(target) = target {
-                if node.kind() == "import_from_statement" && known_modules.contains(&target) {
+                if node.kind() == "import_from_statement" && is_package(&target) {
                     for item in node.children_by_field_name("name", &mut node.walk()) {
                         let name = item.child_by_field_name("name").unwrap_or(item);
                         let path = source.uncommented[name.byte_range()].replace('.', "/");
                         let candidate = normalized_module(&Path::new(&target).join(path));
                         let file = format!("{candidate}.py");
-                        let prefix = format!("{candidate}/");
-                        let is_pkg = files
-                            .range(prefix.clone()..)
-                            .take_while(|file| file.starts_with(&prefix))
-                            .any(|file| file.ends_with(".py"));
+                        let is_pkg = is_package(&candidate);
                         if is_pkg || files.contains(&file) {
                             let module = if is_pkg {
                                 candidate.as_str()
@@ -556,7 +566,7 @@ fn extract_py_imports(
                         }
                     }
                 }
-                let target = if known_modules.contains(&target) {
+                let target = if is_package(&target) {
                     target
                 } else {
                     module_dir(&target).to_owned()

@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+pub const DEPENDENCIES: &str = "Dependencies";
+
 pub fn collect(
     root: &Path,
     cfg: &CodemapConfig,
@@ -104,6 +106,7 @@ pub fn collect(
                 .collect::<BTreeSet<_>>()
             {
                 let key_label = format!("{file}: {key}");
+                let key_label = crate::seclint::redact(&key_label);
                 match (previous.get(key), current.get(key)) {
                     (None, Some(value)) => {
                         dependencies.push(format!("+ {key_label} {}", redact_urls(value)))
@@ -121,7 +124,7 @@ pub fn collect(
             }
         }
         if !dependencies.is_empty() {
-            groups.push(("Dependencies".into(), dependencies));
+            groups.push((DEPENDENCIES.into(), dependencies));
         }
     }
     Ok(groups)

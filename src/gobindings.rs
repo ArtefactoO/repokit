@@ -86,7 +86,7 @@ fn resolve<'a>(
         }
     }
 
-    let binding = find_binding(call, name, text, false)?;
+    let binding = find_binding(call, name, text, Lookup::Declaration)?;
     let ty = binding.ty.and_then(|node| go_type(node, text));
     let inferred = ty.or_else(|| {
         let value = binding.value?;
@@ -107,7 +107,32 @@ struct Binding<'tree> {
     value: Option<Node<'tree>>,
 }
 
-fn declaration<'tree>(node: Node<'tree>, name: &str, text: &str) -> Option<Binding<'tree>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Declaration,
+    Assignment,
+    Effects,
+}
+
+fn is_reassignment(node: Node<'_>) -> bool {
+    match node.kind() {
+        "assignment_statement" => true,
+        "range_clause" | "receive_statement" => node
+            .children(&mut node.walk())
+            .any(|child| child.kind() == "="),
+        _ => false,
+    }
+}
+
+fn declaration<'tree>(
+    node: Node<'tree>,
+    name: &str,
+    text: &str,
+    lookup: Lookup,
+) -> Option<Binding<'tree>> {
+    if lookup == Lookup::Declaration && is_reassignment(node) {
+        return None;
+    }
     let named = |node: Node<'_>| node.kind() == "identifier" && &text[node.byte_range()] == name;
     let (ty, value) = match node.kind() {
         "range_clause" | "receive_statement" => {
@@ -115,7 +140,7 @@ fn declaration<'tree>(node: Node<'tree>, name: &str, text: &str) -> Option<Bindi
             let declares = node
                 .children(&mut node.walk())
                 .any(|child| child.kind() == ":=");
-            if !declares || !children(left).into_iter().any(named) {
+            if !(declares || is_reassignment(node)) || !children(left).into_iter().any(named) {
                 return None;
             }
             (None, None)
@@ -146,52 +171,77 @@ pub fn binding_value<'tree>(
     name: &str,
     text: &str,
 ) -> Option<Option<Node<'tree>>> {
-    find_binding(call, name, text, true).map(|binding| binding.value)
+    find_binding(call, name, text, Lookup::Effects).map(|binding| binding.value)
 }
 
 pub fn binding_is_const(call: Node<'_>, name: &str, text: &str) -> Option<bool> {
-    find_binding(call, name, text, false).map(|binding| binding.node.kind() == "const_spec")
+    find_binding(call, name, text, Lookup::Declaration)
+        .map(|binding| binding.node.kind() == "const_spec")
 }
 
-fn conditional_reassignment<'tree>(
-    statement: Node<'tree>,
-    call: Node<'tree>,
-    name: &str,
-    text: &str,
-) -> bool {
-    if !matches!(
-        statement.kind(),
-        "block"
-            | "if_statement"
-            | "expression_switch_statement"
-            | "type_switch_statement"
-            | "select_statement"
-            | "for_statement"
-    ) {
-        return false;
-    }
-    let binding = find_binding(call, name, text, false).map(|binding| binding.node);
+fn may_reassign<'tree>(statement: Node<'tree>, call: Node<'tree>, name: &str, text: &str) -> bool {
     let mut pending = vec![statement];
+    let mut invoked = BTreeSet::new();
     while let Some(node) = pending.pop() {
-        if node.kind() == "func_literal" {
+        if matches!(
+            node.kind(),
+            "func_literal" | "function_declaration" | "method_declaration"
+        ) {
             continue;
         }
-        if node.kind() == "assignment_statement"
-            && declaration(node, name, text).is_some()
-            && find_binding(node, name, text, false).map(|binding| binding.node) == binding
+        if is_reassignment(node) && declaration(node, name, text, Lookup::Assignment).is_some() {
+            let at_write =
+                find_binding(node, name, text, Lookup::Declaration).map(|binding| binding.node);
+            let at_use =
+                find_binding(call, name, text, Lookup::Declaration).map(|binding| binding.node);
+            if at_write == at_use {
+                return true;
+            }
+        }
+        if let Some(function) = node
+            .child_by_field_name("function")
+            .filter(|_| node.kind() == "call_expression")
         {
-            return true;
+            let function = crate::sources::unparenthesized(function);
+            let invoked_function = if function.kind() == "identifier" {
+                let name = &text[function.byte_range()];
+                find_binding(node, name, text, Lookup::Assignment).and_then(|binding| binding.value)
+            } else {
+                Some(function)
+            };
+            if let Some(function) = invoked_function
+                .map(crate::sources::unparenthesized)
+                .filter(|node| node.kind() == "func_literal" && invoked.insert(node.id()))
+            {
+                pending.extend(function.child_by_field_name("body"));
+            }
         }
         pending.extend(children(node));
     }
     false
 }
 
+fn declarations_or_statement(node: Node<'_>) -> Vec<Node<'_>> {
+    if !matches!(node.kind(), "var_declaration" | "const_declaration") {
+        return vec![node];
+    }
+    children(node)
+        .into_iter()
+        .flat_map(|child| {
+            if child.kind() == "var_spec_list" {
+                children(child)
+            } else {
+                vec![child]
+            }
+        })
+        .collect()
+}
+
 fn find_binding<'tree>(
     call: Node<'tree>,
     name: &str,
     text: &str,
-    include_assignments: bool,
+    lookup: Lookup,
 ) -> Option<Binding<'tree>> {
     for scope in std::iter::successors(call.parent(), |node| node.parent()) {
         let statements = match scope.kind() {
@@ -223,33 +273,22 @@ fn find_binding<'tree>(
         };
         for node in statements
             .into_iter()
+            .flat_map(declarations_or_statement)
             .rev()
             .filter(|node| scope.kind() == "source_file" || node.end_byte() <= call.start_byte())
         {
-            let found = match node.kind() {
-                "var_declaration" | "const_declaration" => children(node)
-                    .into_iter()
-                    .flat_map(|child| {
-                        if child.kind() == "var_spec_list" {
-                            children(child)
-                        } else {
-                            vec![child]
-                        }
-                    })
-                    .rev()
-                    .find_map(|spec| declaration(spec, name, text)),
-                "assignment_statement" if !include_assignments => None,
-                _ => declaration(node, name, text),
-            };
-            if include_assignments && conditional_reassignment(node, call, name, text) {
+            if let Some(binding) = declaration(node, name, text, lookup) {
+                return Some(binding);
+            }
+            if lookup == Lookup::Effects
+                && node.end_byte() <= call.start_byte()
+                && may_reassign(node, call, name, text)
+            {
                 return Some(Binding {
                     node,
                     ty: None,
                     value: None,
                 });
-            }
-            if let Some(binding) = found {
-                return Some(binding);
             }
         }
         if matches!(scope.kind(), "type_case" | "default_case") {
@@ -281,7 +320,7 @@ fn find_binding<'tree>(
                 .and_then(|params| {
                     children(params)
                         .into_iter()
-                        .find_map(|node| declaration(node, name, text))
+                        .find_map(|node| declaration(node, name, text, Lookup::Declaration))
                 })
             {
                 return Some(binding);

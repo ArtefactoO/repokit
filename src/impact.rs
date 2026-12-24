@@ -464,11 +464,18 @@ fn print_contracts(contracts: &[(String, Vec<String>)], brief: bool) {
         let items = &items[..items.len() - usize::from(truncated)];
         let limit = if brief { items.len() } else { 6 };
         for item in items.iter().take(limit) {
+            // Dependency specs are already URL-sanitized by contractdiff. Retain
+            // nonsensitive query fields such as the release or mode selector.
+            let safe = if title == crate::contractdiff::DEPENDENCIES {
+                crate::seclint::redact_tokens(item)
+            } else {
+                crate::seclint::redact(item)
+            };
             if brief {
                 let prefix = if item.starts_with("  ") { "  " } else { "" };
-                println!("{prefix}- {}", crate::seclint::redact(item.trim()));
+                println!("{prefix}- {}", safe.trim());
             } else {
-                println!("    {}", crate::seclint::redact(item));
+                println!("    {safe}");
             }
         }
         if items.len() > limit {

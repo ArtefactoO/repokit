@@ -69,7 +69,7 @@ fn has_secret_left_boundary(text: &str, start: usize) -> bool {
     false
 }
 
-pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
+fn token_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for token in secret_pattern().find_iter(text) {
         if ranges.last().is_some_and(|range| token.start() < range.end) {
@@ -95,6 +95,50 @@ pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
         ranges.push(token.start()..end);
     }
     ranges
+}
+
+pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = token_ranges(text);
+    for (_, target) in addresses(text) {
+        let start = target.start();
+        let masked = mask_url_placeholders(target.as_str());
+        let authority = authority(&masked);
+        if let Some(at) = authority.rfind('@').filter(|&at| at > 0) {
+            ranges.push(start..start + at);
+        }
+        let suffix = &masked[authority.len()..];
+        if let Some(delimiter) = suffix.find(['?', '#']) {
+            let from = start + authority.len() + delimiter + 1;
+            if from < target.end() {
+                ranges.push(from..target.end());
+            }
+        }
+    }
+    merge_ranges(ranges)
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|previous| range.start < previous.end)
+        {
+            previous.end = previous.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+pub fn redact_tokens(text: &str) -> std::borrow::Cow<'_, str> {
+    let ranges = token_ranges(text);
+    if ranges.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(redact_slice(text, 0, &ranges))
 }
 
 pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
@@ -463,20 +507,53 @@ const NAMESPACE_HOSTS: &[&str] = &[
     "schemas.xmlsoap.org",
 ];
 
-fn url_host(target: &str) -> Option<&str> {
-    let authority = target.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    if let Some(ipv6) = host_port.strip_prefix('[') {
-        let address = ipv6.split_once(']')?.0;
+fn mask_url_placeholders(url: &str) -> std::borrow::Cow<'_, str> {
+    static PLACEHOLDER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"\$?\{[^{}\r\n]*\}").unwrap());
+    PLACEHOLDER.replace_all(url, |parts: &regex::Captures<'_>| {
+        "~".repeat(parts[0].len())
+    })
+}
+
+fn addresses(text: &str) -> impl Iterator<Item = (regex::Match<'_>, regex::Match<'_>)> {
+    static URL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)([a-z][a-z0-9+.-]*)://((?:\$?\{[^{}\r\n]*\}|[^\s"'`<>])+)"#).unwrap()
+    });
+    URL.captures_iter(text).filter_map(|capture| {
+        let scheme = capture.get(1)?;
+        has_secret_left_boundary(text, scheme.start()).then(|| (scheme, capture.get(2).unwrap()))
+    })
+}
+
+fn authority(target: &str) -> &str {
+    target.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+fn url_host(host_port: &str) -> Option<&str> {
+    let (host, port) = if let Some(ipv6) = host_port.strip_prefix('[') {
+        let (address, suffix) = ipv6.split_once(']')?;
         address.parse::<std::net::Ipv6Addr>().ok()?;
-        return Some(&host_port[..address.len() + 2]);
-    }
-    let host = host_port.split(':').next()?.trim_end_matches('.');
-    (!host.is_empty()
-        && host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
-    .then_some(host)
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (&host_port[..address.len() + 2], port)
+    } else {
+        let (host, port) = host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        let host = host.trim_end_matches('.');
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+        {
+            return None;
+        }
+        (host, port)
+    };
+    (port.is_none_or(|port| port.parse::<u16>().is_ok())).then_some(host)
 }
 
 fn is_local_host(host: &str) -> bool {
@@ -488,9 +565,6 @@ fn is_local_host(host: &str) -> bool {
 }
 
 fn literal_infrastructure(text: &str, cfg: &Config) -> Vec<(&'static str, usize, String)> {
-    static URL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(https?|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?)://([^\s"'`<>]+)"#).unwrap()
-    });
     static TOKEN: std::sync::LazyLock<Regex> =
         std::sync::LazyLock::new(|| Regex::new(r"[a-zA-Z0-9_.-]+").unwrap());
     let allowed = |host: &str| {
@@ -502,59 +576,63 @@ fn literal_infrastructure(text: &str, cfg: &Config) -> Vec<(&'static str, usize,
     };
     let mut findings = Vec::new();
     let mut urls = Vec::new();
-    for capture in URL.captures_iter(text) {
-        let full = capture.get(0).unwrap();
-        if text[..full.start()]
-            .chars()
-            .next_back()
-            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.'))
-        {
-            continue;
+    for (scheme, address) in addresses(text) {
+        urls.push(scheme.start()..address.end());
+        let kind = scheme.as_str().to_ascii_lowercase();
+        let http = matches!(kind.as_str(), "http" | "https");
+        let dsn = matches!(
+            kind.as_str(),
+            "postgres"
+                | "postgresql"
+                | "mysql"
+                | "redis"
+                | "rediss"
+                | "mongodb"
+                | "mongodb+srv"
+                | "amqp"
+                | "amqps"
+        );
+        let target = address.as_str().trim_end_matches([')', ',', ';', '}']);
+        let host_ports = authority(target).rsplit('@').next().unwrap_or("");
+        let mut hosts = BTreeSet::new();
+        if dsn {
+            hosts.extend(host_ports.split(',').filter_map(url_host));
+        } else {
+            hosts.extend(url_host(host_ports));
         }
-        urls.push(full.range());
-        let scheme = capture[1].to_ascii_lowercase();
-        let http = matches!(scheme.as_str(), "http" | "https");
-        let target = capture[2].trim_end_matches([')', ',', ';', '}']);
-        let host = url_host(target);
         if cfg.forbid_hardcoded_dsn
-            && !http
-            && (host.is_some()
-                || target.starts_with('/')
-                    && target
-                        .split(['?', '#'])
-                        .next()
-                        .is_some_and(|path| !path.trim_matches('/').is_empty()))
+            && dsn
+            && (!hosts.is_empty() || target.starts_with('/') && authority_path_exists(target))
         {
             findings.push((
                 "hardcoded-dsn",
-                full.start(),
-                format!("hardcoded {scheme} DSN"),
+                scheme.start(),
+                format!("hardcoded {kind} DSN"),
             ));
         }
-        let Some(host) = host.filter(|host| !allowed(host)) else {
-            continue;
-        };
-        if cfg.forbid_hardcoded_urls
-            && http
-            && !NAMESPACE_HOSTS
-                .iter()
-                .any(|namespace| host.eq_ignore_ascii_case(namespace))
-        {
-            findings.push((
-                "hardcoded-url",
-                full.start(),
-                format!(
-                    "hardcoded URL origin {scheme}://{}",
-                    host.to_ascii_lowercase()
-                ),
-            ));
-        }
-        if cfg.forbid_hardcoded_hosts && is_local_host(host) {
-            findings.push((
-                "hardcoded-host",
-                full.start(),
-                format!("hardcoded host {}", host.to_ascii_lowercase()),
-            ));
+        for host in hosts.into_iter().filter(|host| !allowed(host)) {
+            if cfg.forbid_hardcoded_urls
+                && http
+                && !NAMESPACE_HOSTS
+                    .iter()
+                    .any(|namespace| host.eq_ignore_ascii_case(namespace))
+            {
+                findings.push((
+                    "hardcoded-url",
+                    scheme.start(),
+                    format!(
+                        "hardcoded URL origin {kind}://{}",
+                        host.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            if cfg.forbid_hardcoded_hosts && is_local_host(host) {
+                findings.push((
+                    "hardcoded-host",
+                    scheme.start(),
+                    format!("hardcoded host {}", host.to_ascii_lowercase()),
+                ));
+            }
         }
     }
     if cfg.forbid_hardcoded_hosts {
@@ -585,11 +663,130 @@ fn literal_infrastructure(text: &str, cfg: &Config) -> Vec<(&'static str, usize,
     findings
 }
 
+fn authority_path_exists(target: &str) -> bool {
+    target
+        .split(['?', '#'])
+        .next()
+        .is_some_and(|path| !path.trim_matches('/').is_empty())
+}
+
+fn in_ranges(position: usize, ranges: &[Range<usize>]) -> bool {
+    ranges
+        .get(ranges.partition_point(|range| range.end <= position))
+        .is_some_and(|range| range.contains(&position))
+}
+
+fn rust_attributes(node: tree_sitter::Node<'_>) -> impl Iterator<Item = tree_sitter::Node<'_>> {
+    std::iter::successors(node.prev_named_sibling(), |node| node.prev_named_sibling())
+        .take_while(|node| {
+            matches!(
+                node.kind(),
+                "attribute_item" | "line_comment" | "block_comment"
+            )
+        })
+        .filter(|node| node.kind() == "attribute_item")
+}
+
+fn rust_test_attribute(node: tree_sitter::Node<'_>, code: &str) -> bool {
+    let attribute: String = code[node.byte_range()]
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    matches!(
+        attribute.as_str(),
+        "#[test]" | "#[cfg(test)]" | "#![cfg(test)]"
+    )
+}
+
+fn rust_test_module(root: &Path, file: &str) -> bool {
+    // Look up the conventional external tests module without classifying a
+    // production module solely by its filename.
+    let path = Path::new(file);
+    if path.file_name().and_then(|name| name.to_str()) != Some("tests.rs") {
+        return false;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let parents = [
+        dir.join("lib.rs"),
+        dir.join("main.rs"),
+        dir.join("mod.rs"),
+        dir.with_extension("rs"),
+    ];
+    let mut test_only = false;
+    for parent in parents {
+        let Ok(raw) = fs::read_to_string(root.join(&parent)) else {
+            continue;
+        };
+        let Some(source) = Source::parse(&parent.to_string_lossy(), &raw) else {
+            continue;
+        };
+        let code = &source.uncommented;
+        for node in sources::children(source.tree.root_node()) {
+            if node.kind() != "mod_item"
+                || node.child_by_field_name("body").is_some()
+                || !node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| &code[name.byte_range()] == "tests")
+            {
+                continue;
+            }
+            let attributes: Vec<_> = rust_attributes(node).collect();
+            if attributes.iter().any(|attr| {
+                code[attr.byte_range()]
+                    .trim_start_matches('#')
+                    .trim_start_matches('[')
+                    .trim_start()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .next()
+                    == Some("path")
+            }) {
+                continue;
+            }
+            if !attributes
+                .into_iter()
+                .any(|attr| rust_test_attribute(attr, code))
+            {
+                return false;
+            }
+            test_only = true;
+        }
+    }
+    test_only
+}
+
+fn rust_test_ranges(source: &Source) -> Vec<Range<usize>> {
+    let root = source.tree.root_node();
+    let code = &source.uncommented;
+    let mut ranges = Vec::new();
+    for attribute in sources::descendants(root) {
+        let item = match attribute.kind() {
+            "attribute_item" => std::iter::successors(attribute.next_named_sibling(), |node| {
+                node.next_named_sibling()
+            })
+            .find(|node| {
+                !matches!(
+                    node.kind(),
+                    "attribute_item" | "line_comment" | "block_comment"
+                )
+            }),
+            "inner_attribute_item" => attribute.parent(),
+            _ => continue,
+        };
+        if let Some(item) = item.filter(|_| rust_test_attribute(attribute, code)) {
+            ranges.push(item.byte_range());
+        }
+    }
+    merge_ranges(ranges)
+}
+
 fn infrastructure_violations(
     file: &str,
     text: &str,
     source: &Source,
     cfg: &Config,
+    excluded: &[Range<usize>],
 ) -> Vec<ArchViolation> {
     if !cfg.forbid_hardcoded_dsn && !cfg.forbid_hardcoded_hosts && !cfg.forbid_hardcoded_urls {
         return Vec::new();
@@ -606,29 +803,31 @@ fn infrastructure_violations(
         )
     }) {
         let range = node.byte_range();
-        let mut start = range.start;
-        // Examine literal chunks independently of any interpolated code.
-        for interpolation in sources::children(node)
+        if in_ranges(range.start, excluded) {
+            continue;
+        }
+        let mut literal = std::borrow::Cow::Borrowed(&text[range.clone()]);
+        for child in sources::children(node)
             .into_iter()
             .filter(|child| matches!(child.kind(), "interpolation" | "template_substitution"))
-            .map(|child| child.byte_range())
-            .chain(std::iter::once(range.end..range.end))
         {
-            for (rule, offset, detail) in
-                literal_infrastructure(&text[start..interpolation.start], cfg)
-            {
-                let position = start + offset;
-                if !source.escaped_at(text, position, range.clone(), &["sec-ok", "arch-ok"]) {
-                    violations.push(ArchViolation {
-                        rule: rule.into(),
-                        file: file.into(),
-                        line: source.line(position),
-                        detail,
-                        reason: "read infrastructure addresses from configuration".into(),
-                    });
-                }
+            // Keep byte positions and URI separators from literal text only.
+            let relative = child.start_byte() - range.start..child.end_byte() - range.start;
+            literal
+                .to_mut()
+                .replace_range(relative.clone(), &"~".repeat(relative.len()));
+        }
+        for (rule, offset, detail) in literal_infrastructure(&literal, cfg) {
+            let position = range.start + offset;
+            if !source.escaped_at(text, position, range.clone(), &["sec-ok", "arch-ok"]) {
+                violations.push(ArchViolation {
+                    rule: rule.into(),
+                    file: file.into(),
+                    line: source.line(position),
+                    detail,
+                    reason: "read infrastructure addresses from configuration".into(),
+                });
             }
-            start = interpolation.end;
         }
     }
     violations
@@ -774,12 +973,21 @@ pub fn check(
         } else {
             None
         };
+        let excluded = if extension(&file) == "rs" && rust_test_module(root, &file) {
+            std::iter::once(0..text.len()).collect()
+        } else if extension(&file) == "rs" {
+            source.as_ref().map_or_else(Vec::new, rust_test_ranges)
+        } else {
+            Vec::new()
+        };
         if scan_secrets {
             let starts = sources::line_starts(text);
-            for range in secret_ranges(text) {
-                if source.as_ref().is_some_and(|source| {
-                    source.escaped(text, range.clone(), &["sec-ok", "arch-ok"])
-                }) {
+            for range in token_ranges(text) {
+                if in_ranges(range.start, &excluded)
+                    || source.as_ref().is_some_and(|source| {
+                        source.escaped(text, range.clone(), &["sec-ok", "arch-ok"])
+                    })
+                {
                     continue;
                 }
                 violations.push(ArchViolation {
@@ -792,7 +1000,9 @@ pub fn check(
             }
         }
         let Some(source) = source else { continue };
-        violations.extend(infrastructure_violations(&file, text, &source, cfg));
+        violations.extend(infrastructure_violations(
+            &file, text, &source, cfg, &excluded,
+        ));
         let package_consts = if cfg.forbid_sql_concat && extension(&file) == "go" {
             let dir = crate::deps::module_dir(&file);
             let packages = go_constants
@@ -804,7 +1014,9 @@ pub fn check(
         };
         for rule in rules {
             for hit in rule.hits(text, &source, package_consts) {
-                if source.escaped_at(text, hit.position, hit.expression, &["sec-ok", "arch-ok"]) {
+                if in_ranges(hit.position, &excluded)
+                    || source.escaped_at(text, hit.position, hit.expression, &["sec-ok", "arch-ok"])
+                {
                     continue;
                 }
                 violations.push(ArchViolation {
@@ -885,6 +1097,10 @@ allow_hosts = ["LOCALHOST", "172.20.1.1", "ALLOWED.EXAMPLE"]
         ] {
             assert!(literal_infrastructure(safe, &config).is_empty(), "{safe}");
         }
+        assert_eq!(
+            literal_infrastructure("ftp://127.0.0.1/payload", &config),
+            [("hardcoded-host", 0, "hardcoded host 127.0.0.1".into())]
+        );
         let http = "https://user:private-marker@www.example.org:443/a?secret=query-marker#fragment";
         assert_eq!(
             literal_infrastructure(http, &config),
