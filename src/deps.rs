@@ -354,7 +354,9 @@ fn extract_ts_imports(
         let children: Vec<_> = node.named_children(&mut cursor).collect();
         pending.extend(children.into_iter().rev());
         let source = match node.kind() {
-            "import_statement" | "export_statement" => node.child_by_field_name("source"),
+            "import_statement" | "export_statement" | "import_require_clause" => {
+                node.child_by_field_name("source")
+            }
             "call_expression"
                 if node
                     .child_by_field_name("function")

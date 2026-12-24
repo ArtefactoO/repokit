@@ -71,10 +71,23 @@ impl<'a> DocRefs<'a> {
         text: &'s str,
         check_adrs: bool,
     ) -> impl Iterator<Item = (regex::Match<'s>, bool)> + 's {
-        let urls = url_ranges(text);
+        self.missing_in(text, check_adrs, 0, url_ranges(text))
+    }
+
+    fn missing_in<'s>(
+        &'s self,
+        text: &'s str,
+        check_adrs: bool,
+        offset: usize,
+        urls: impl AsRef<[std::ops::Range<usize>]> + 's,
+    ) -> impl Iterator<Item = (regex::Match<'s>, bool)> + 's {
         REFS.captures_iter(text).filter_map(move |cap| {
             let found = cap.get(0)?;
-            if urls.iter().any(|url| url.contains(&found.start())) {
+            if urls
+                .as_ref()
+                .iter()
+                .any(|url| url.contains(&(offset + found.start())))
+            {
                 return None;
             }
             if let Some(num) = cap.name("doc") {
@@ -135,9 +148,11 @@ impl<'a> DocRefs<'a> {
     }
 
     pub fn strip_missing(&self, text: &str) -> String {
+        let urls = url_ranges(text);
         let links = LINK.replace_all(text, |cap: &regex::Captures<'_>| {
+            let target = cap.get(2).unwrap();
             if self
-                .missing(&cap[2], true)
+                .missing_in(target.as_str(), true, target.start(), &urls)
                 .any(|(reference, _)| reference.start() == 0)
             {
                 cap[1].to_owned()
@@ -145,11 +160,15 @@ impl<'a> DocRefs<'a> {
                 cap[0].to_owned()
             }
         });
+        // Link replacements can shift offsets. Recompute ranges on the whole
+        // edited summary before passing any parenthetical substring to the linter.
+        let urls = url_ranges(&links);
         let groups = GROUP.replace_all(&links, |cap: &regex::Captures<'_>| {
-            let group = &cap[0][1..cap[0].len() - 1];
-            let cleaned = self.strip_refs(group);
+            let whole = cap.get(0).unwrap();
+            let group = &whole.as_str()[1..whole.len() - 1];
+            let cleaned = self.strip_refs(group, whole.start() + 1, &urls);
             if cleaned == group {
-                return cap[0].to_owned();
+                return whole.as_str().to_owned();
             }
             let cleaned = clean_separators(&cleaned);
             if cleaned.is_empty() {
@@ -158,7 +177,7 @@ impl<'a> DocRefs<'a> {
                 format!("({cleaned})")
             }
         });
-        let result = self.strip_refs(&groups);
+        let result = self.strip_refs(&groups, 0, &url_ranges(&groups));
         if result == text {
             return result;
         }
@@ -166,10 +185,10 @@ impl<'a> DocRefs<'a> {
         clean_separators(&result)
     }
 
-    fn strip_refs(&self, text: &str) -> String {
+    fn strip_refs(&self, text: &str, offset: usize, urls: &[std::ops::Range<usize>]) -> String {
         let mut result = String::new();
         let mut end = 0;
-        for (reference, _) in self.missing(text, true) {
+        for (reference, _) in self.missing_in(text, true, offset, urls) {
             let mut start = reference.start();
             let after_ref = reference.end();
             let section_after = |pos| {
@@ -196,7 +215,33 @@ impl<'a> DocRefs<'a> {
 }
 
 fn clean_separators(text: &str) -> String {
-    let text = text.trim_matches([',', ';', ' ', '\t']);
+    let mut result = String::new();
+    let mut end = 0;
+    for url in url_ranges(text) {
+        if url.start < end {
+            continue;
+        }
+        let before = &text[end..url.start];
+        let before = if end == 0 {
+            before.trim_start_matches([',', ';', ' ', '\t'])
+        } else {
+            before
+        };
+        result.push_str(&clean_punctuation(before));
+        result.push_str(&text[url.clone()]);
+        end = url.end;
+    }
+    let tail = &text[end..];
+    let tail = if end == 0 {
+        tail.trim_matches([',', ';', ' ', '\t'])
+    } else {
+        tail.trim_end_matches([',', ';', ' ', '\t'])
+    };
+    result.push_str(&clean_punctuation(tail));
+    result
+}
+
+fn clean_punctuation(text: &str) -> String {
     let stripped = ORPHANED_PUNCTUATION.replace_all(text, |caps: &regex::Captures<'_>| {
         caps.get(1).map_or_else(
             || format!("{} ", caps[0].chars().next().unwrap()),
@@ -288,5 +333,19 @@ mod tests {
         let text = "Package telemetry (AGT-005; longer note starts here).";
         let end = DocRefs::summary_end(text, 32);
         assert_eq!(&text[..end], "Package telemetry");
+    }
+    #[test]
+    fn keeps_parentheses_inside_absolute_urls_through_markup_cleanup() {
+        let config = CodemapConfig::default();
+        let root = std::env::temp_dir().join(format!("repokit-url-group-{}", std::process::id()));
+        let refs = DocRefs::new(&root, &config);
+        let url = "https://example.com/guide_(docs/05)/photo";
+        let text = format!(
+            "Package reads {url} and [remote]({url}). See [guide](docs/08.md) (docs/05 §12)."
+        );
+        assert_eq!(
+            refs.strip_missing(&text),
+            format!("Package reads {url} and [remote]({url}). See guide.")
+        );
     }
 }

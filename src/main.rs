@@ -164,6 +164,14 @@ fn run(cli: Cli) -> Result<(), String> {
         return codemap::merge_driver(ours, theirs);
     }
 
+    if let Commands::HookStop { format, sync } = &cli.command {
+        let format = hook::HookFormat::parse(format)?;
+        if !hook::run_hook_stop(cli.config.as_deref(), format, *sync)? {
+            return Err("hook-stop failed".into());
+        }
+        return Ok(());
+    }
+
     let (root, cfg_path) = config::find_repo_root(cli.config.as_deref())?;
     let cfg = config::load_config(&cfg_path)?;
 
@@ -259,16 +267,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Doctor => doctor::run_doctor(&cfg.doctor),
-        Commands::HookStop { format, sync } => {
-            let fmt = hook::HookFormat::parse(&format)?;
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            let ok = hook::run_hook_stop(&root, &cfg, &index, &dep_graph, fmt, sync)?;
-            if !ok {
-                return Err("hook-stop failed".to_string());
-            }
-            Ok(())
-        }
+        Commands::HookStop { .. } => unreachable!(),
     }
 }
 

@@ -71,7 +71,7 @@ The three-argument Git driver accepts identical input maps. When the maps differ
 ./scripts/repokit impact --base origin/main --brief
 ```
 
-The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, files at 85% of their line budget within the configured source directories or with an explicit allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and newly required request fields carry a `BREAKING` marker. Newly required response-only fields are marked `[response]`. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
+The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, files at 85% of their line budget within the configured source directories or with an explicit allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and newly required request fields carry a `BREAKING` marker. Newly required response-only fields are marked `[response]`. OpenAPI output is capped at 200 findings. A truncated section ends with `... truncated`. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
 
 ## CI integration
 

@@ -371,7 +371,13 @@ pub fn env_var_names(raw: &str) -> Vec<String> {
             {
                 vars.push(key.to_owned());
             }
-            value.trim_start()
+            let value = value.trim_start();
+            if let Some(delimiter @ ('\x22' | '\'')) = value.chars().next() {
+                quote = Some(delimiter);
+                &value[1..]
+            } else {
+                value
+            }
         };
         let mut escaped = false;
         let mut previous_whitespace = true;
@@ -382,8 +388,6 @@ pub fn env_var_names(raw: &str) -> Vec<String> {
                 escaped = true;
             } else if quote == Some(ch) {
                 quote = None;
-            } else if quote.is_none() && matches!(ch, '\x22' | '\'') {
-                quote = Some(ch);
             } else if quote.is_none() && ch == '#' && previous_whitespace {
                 break;
             }

@@ -223,6 +223,10 @@ fn print_contracts(contracts: &[(String, Vec<String>)], brief: bool) {
         if items.is_empty() {
             println!("  No tracked contract changes.");
         }
+        let truncated = items
+            .last()
+            .is_some_and(|last| last == crate::openapidiff::TRUNCATED);
+        let items = &items[..items.len() - usize::from(truncated)];
         let limit = if brief { items.len() } else { 6 };
         for item in items.iter().take(limit) {
             if brief {
@@ -234,6 +238,9 @@ fn print_contracts(contracts: &[(String, Vec<String>)], brief: bool) {
         }
         if items.len() > limit {
             println!("    ... +{} more", items.len() - limit);
+        }
+        if truncated {
+            println!("    {}", crate::openapidiff::TRUNCATED);
         }
     }
 }

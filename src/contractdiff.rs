@@ -235,4 +235,24 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn sql_constraints_never_appear_as_columns_in_the_brief() {
+        let sql = "ALTER TABLE t ADD UNIQUE NULLS NOT DISTINCT (x);
+ALTER TABLE t ADD UNIQUE USING INDEX idx;
+ALTER TABLE t ADD UNIQUE (x);
+ALTER TABLE t ADD EXCLUDE (x WITH =);
+ALTER TABLE t ADD EXCLUDE USING gist (y WITH &&);
+ALTER TABLE t ADD COLUMN IF NOT EXISTS \"unique\" text;
+ALTER TABLE t ADD COLUMN \"exclude\" text;\nALTER TABLE t ADD exclude int;
+ALTER TABLE t ADD COLUMN identity int;";
+        assert_eq!(
+            sql_diff("", sql),
+            [
+                "+ ADD COLUMN t.exclude int",
+                "+ ADD COLUMN t.exclude text",
+                "+ ADD COLUMN t.identity int",
+                "+ ADD COLUMN t.unique text",
+            ]
+        );
+    }
 }

@@ -234,7 +234,6 @@ fn merge_codemap_writes_requested_output_and_preserves_input_on_conflict() {
         "<<<<<<< ours\npub fn ours() {}\n=======\npub fn theirs() {}\n>>>>>>> branch\n",
         "<<<<<<<\npub fn ours() {}\n=======\npub fn theirs() {}\n>>>>>>>\n",
         "<<<<<<<<<< ours\npub fn ours() {}\n==========\npub fn theirs() {}\n>>>>>>>>>>\n",
-        "<<< ours\npub fn ours() {}\n===\npub fn theirs() {}\n>>>\n",
         "pub fn hello() {}\n=======\n",
     ] {
         repo.file("src/mod/mod.rs", conflict);
@@ -339,7 +338,7 @@ fn impact_never_discloses_multiline_env_values_in_either_mode() {
         "[project]\nname = 'env'\n[codemap]\nenv_file = './.env.example'\n",
     );
     let base = repo.commit();
-    repo.file(".env.example", "MULTI=\"hello\\\"\nSYNTHETIC_VALUE==\nlast\"\nexport SINGLE='first\nPRIVATE_VALUE=x\nlast'\nTRAILING=part\\\nCONTINUATION=fake\nCOMBINED=prefix\"first\nCONCAT_FRAGMENT=secret\nlast\"\\\nAFTER_CLOSING_QUOTE=secret\nINVALID KEY=bad\nNEXT=ok\n");
+    repo.file(".env.example", "MULTI=\"hello\\\"\nSYNTHETIC_VALUE==\nlast\"\nexport SINGLE='first\nPRIVATE_VALUE=x\nlast'\nTRAILING=part\\\nCONTINUATION=fake\nCOMBINED=\"first\nCONCAT_FRAGMENT=secret\nlast\"suffix\\\nAFTER_CLOSING_QUOTE=secret\nINVALID KEY=bad\nNEXT=ok\n");
     for extra in [vec![], vec!["--brief"]] {
         let mut args = vec!["impact", "--base", &base];
         args.extend(extra);
@@ -618,4 +617,228 @@ only_changed_base = "origin/absent"
         reason.contains("[doc-lint]") && reason.contains("origin/absent"),
         "{reason}"
     );
+}
+
+#[test]
+fn env_apostrophe_keeps_the_exact_keys_in_codemap_and_impact() {
+    let repo = Repo::new("env-apostrophe");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'env'\n[codemap]\nenv_file = '.env.example'\n",
+    );
+    let empty = repo.commit();
+    repo.file(
+        ".env.example",
+        "AUTHOR=O'Reilly\nMULTI='first\nSYNTHETIC_VALUE==\nlast'\nNEXT=2\n",
+    );
+
+    let verify = |base: &str, sign: char| {
+        let output = repo.repokit(&["codemap"]);
+        assert!(output.status.success());
+        let map = fs::read_to_string(repo.0.join("docs/CODEMAP.md")).unwrap();
+        let fields = map
+            .lines()
+            .find(|line| line.starts_with("- **Env ("))
+            .map(|line| line.split_once(":** ").unwrap().1)
+            .map(|line| {
+                line.split(", ")
+                    .map(|name| name.trim_matches('\x60'))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            fields,
+            if sign == '+' {
+                vec!["AUTHOR", "MULTI", "NEXT"]
+            } else {
+                Vec::new()
+            }
+        );
+        assert!(!map.contains("SYNTHETIC_VALUE"));
+
+        for brief in [false, true] {
+            let mut args = vec!["impact", "--base", base];
+            if brief {
+                args.push("--brief");
+            }
+            let output = repo.repokit(&args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let section = if brief {
+                "### Env vars\n"
+            } else {
+                "  Env vars:\n"
+            };
+            let (_, env) = stdout.split_once(section).unwrap();
+            let names: Vec<_> = env
+                .lines()
+                .skip_while(|line| line.trim().is_empty())
+                .take_while(|line| !line.trim().is_empty())
+                .filter_map(|line| {
+                    let prefix = if brief { "- " } else { "    " };
+                    line.strip_prefix(prefix)?
+                        .strip_prefix(sign)?
+                        .strip_prefix(' ')
+                })
+                .collect();
+            assert_eq!(names, ["AUTHOR", "MULTI", "NEXT"], "{stdout}");
+            assert!(!stdout.contains("SYNTHETIC_VALUE"), "{stdout}");
+        }
+    };
+    verify(&empty, '+');
+    let with_env = repo.commit();
+    fs::remove_file(repo.0.join(".env.example")).unwrap();
+    verify(&with_env, '-');
+}
+
+#[test]
+fn multiline_typescript_require_imports_enforce_boundary_and_cycle_rules() {
+    let repo = Repo::new("ts-require");
+    repo.file(
+        ".repokit.toml",
+        r#"
+[project]
+name = "dependencies"
+[codemap]
+include_dirs = ["src"]
+[arch_lint]
+forbid_cycles = true
+[[arch_lint.rules]]
+name = "api-boundary"
+from = ["src/a/**"]
+forbid_imports = ["src/b"]
+allow_files = ["src/a/ws.ts"]
+"#,
+    );
+    repo.file(
+        "src/a/ws.ts",
+        "import { b } from '../b/x';\nexport const a = b;\n",
+    );
+    repo.file(
+        "src/b/x.ts",
+        "import { a } from '../a/ws';\nexport const b = a;\n",
+    );
+    assert!(repo.repokit(&["arch-lint"]).status.success());
+    for path in ["src/a/other.ts", "src/a/other.tsx"] {
+        repo.file(
+            path,
+            "import other = require(\n    '../b/x'\n);\nexport const result = other;\n",
+        );
+    }
+    let output = repo.repokit(&["arch-lint"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for path in ["src/a/other.ts:1:", "src/a/other.tsx:1:"] {
+        assert!(
+            stderr.contains(&format!("{path} forbidden import")),
+            "{stderr}"
+        );
+    }
+    assert!(stderr.contains("module-cycle"), "{stderr}");
+    let audit = repo.repokit(&["audit"]);
+    assert!(String::from_utf8_lossy(&audit.stdout).contains("src/a -> src/b -> src/a"));
+}
+
+#[test]
+fn short_marker_like_lines_inside_raw_literals_do_not_block_codemap() {
+    let repo = Repo::new("short-markers");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'merge'\n[codemap]\ninclude_dirs = ['src']\n",
+    );
+    repo.file(
+        "src/mod/lib.rs",
+        "pub const EXAMPLE: &str = r\x22< alpha\n=\n> beta\x22;\n",
+    );
+    repo.file(
+        "src/mod/example.ts",
+        "export const example = \x60< alpha\n=\n> beta\x60;\n",
+    );
+    let output = repo.repokit(&["merge-codemap", "base", "ours", "theirs", "out"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let map = fs::read_to_string(repo.0.join("out")).unwrap();
+    assert!(map.contains("example"));
+}
+
+fn agy_reason(repo: &Repo, extra: &[&str]) -> String {
+    let mut args = extra.to_vec();
+    args.extend(["hook-stop", "--sync", "--format", "agy"]);
+    let result = repo.repokit(&args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(payload["decision"], "continue", "{payload}");
+    payload["reason"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn agy_reports_config_openapi_and_output_read_errors_as_json() {
+    let repo = Repo::new("hook-preflight-errors");
+    let normal = "[project]\nname = 'hooks'\n[codemap]\nopenapi = 'openapi.json'\n";
+    assert!(agy_reason(&repo, &["--config", "missing.toml"]).contains("missing.toml"));
+    repo.file(".repokit.toml", "invalid TOML");
+    assert!(agy_reason(&repo, &[]).contains("failed to parse"));
+    repo.file(".repokit.toml", normal);
+    repo.file("openapi.json", "not a JSON file");
+    assert!(agy_reason(&repo, &[]).contains("openapi.json"));
+    assert!(!repo
+        .repokit(&["hook-stop", "--sync", "--format", "codex"])
+        .status
+        .success());
+    repo.file("openapi.json", "{}");
+    fs::create_dir_all(repo.0.join("docs/CODEMAP.md")).unwrap();
+    assert!(agy_reason(&repo, &[]).contains("failed to read"));
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_reports_atomic_write_errors_as_json() {
+    let repo = Repo::new("hook-write-error");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'hooks'\n[codemap]\noutput = 'output.md'\n",
+    );
+    let target = repo.0.join("output.md");
+    std::os::unix::fs::symlink("missing.md", &target).unwrap();
+    assert!(agy_reason(&repo, &[]).contains("failed to write"));
+    assert_eq!(fs::read_link(target).unwrap(), PathBuf::from("missing.md"));
+}
+
+#[test]
+fn impact_shows_openapi_truncation_in_both_output_modes() {
+    let repo = Repo::new("impact-truncation");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'impact'\n[codemap]\nopenapi = 'openapi.json'\n",
+    );
+    repo.file("openapi.json", "{}");
+    let base = repo.commit();
+    let paths: serde_json::Map<String, serde_json::Value> = (0..220)
+        .map(|i| (format!("/{i:03}"), serde_json::json!({"get":{}})))
+        .collect();
+    repo.file(
+        "openapi.json",
+        &serde_json::json!({"paths": paths}).to_string(),
+    );
+    for brief in [false, true] {
+        let mut args = vec!["impact", "--base", &base];
+        if brief {
+            args.push("--brief");
+        }
+        let output = repo.repokit(&args);
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("... truncated"), "{stdout}");
+    }
 }

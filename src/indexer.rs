@@ -216,7 +216,7 @@ fn has_conflict_block(src: &str) -> bool {
             continue;
         }
         let width = line.bytes().take_while(|&b| b == marker).count();
-        if !line[width..].starts_with(' ') && !line[width..].is_empty() {
+        if width < 7 || !line[width..].starts_with(' ') && !line[width..].is_empty() {
             continue;
         }
         match marker {
