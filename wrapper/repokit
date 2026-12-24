@@ -3,7 +3,7 @@
 set -eu
 
 REPOKIT_REPO="${REPOKIT_REPO:-ArtefactoO/repokit}"
-REPOKIT_VERSION="${REPOKIT_VERSION:-v0.2.0}"
+REPOKIT_VERSION="${REPOKIT_VERSION:-v0.3.0}"
 CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/repokit/${REPOKIT_VERSION}"
 
 os="$(uname -s)"

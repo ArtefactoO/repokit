@@ -30,6 +30,12 @@ reason = "ядро не должно зависеть от transport-слоя и
 [arch_lint.file_size]
 max_lines = 500
 
+[arch_lint.comments]
+max_block_lines = 10
+forbid_banners = true
+check_doc_refs = true
+require_inline_tags = ["WHY:", "INVARIANT:", "SECURITY:", "SAFETY:", "COMPAT:", "WORKAROUND:", "TODO("]
+
 [[impact.doc_owners]]
 paths = ["crates/kernel/**"]
 docs = ["crates/kernel/AGENTS.md"]

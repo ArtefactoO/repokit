@@ -21,7 +21,7 @@ pub fn run_arch_lint(
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
 ) -> Result<(), String> {
-    if cfg.rules.is_empty() && cfg.file_size.is_none() {
+    if cfg.rules.is_empty() && cfg.file_size.is_none() && cfg.comments.is_none() {
         println!("arch-lint: no rules configured ✓");
         return Ok(());
     }
@@ -182,13 +182,26 @@ pub fn run_arch_lint(
         }
     }
 
+    if let Some(c_cfg) = &cfg.comments {
+        let comment_violations = crate::commentlint::check_comments(root, c_cfg, codemap_cfg)?;
+        violations.extend(comment_violations);
+    }
+
     if violations.is_empty() {
         let size_note = cfg
             .file_size
             .as_ref()
             .map(|f| format!(" + file_size<={}", f.max_lines))
             .unwrap_or_default();
-        println!("arch-lint: {} rule(s){size_note} ok ✓", cfg.rules.len());
+        let comment_note = if cfg.comments.is_some() {
+            " + comments"
+        } else {
+            ""
+        };
+        println!(
+            "arch-lint: {} rule(s){size_note}{comment_note} ok ✓",
+            cfg.rules.len()
+        );
         return Ok(());
     }
 
@@ -246,6 +259,7 @@ mod tests {
                 reason: "agent runs on router, not DB".into(),
             }],
             file_size: None,
+            comments: None,
         };
         let err = run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps).unwrap_err();
         assert!(err.contains("1 violation"));
@@ -271,6 +285,7 @@ mod tests {
                 exclude_patterns: vec![],
                 allow_max,
             }),
+            comments: None,
         };
         let cm = CodemapConfig {
             include_dirs: vec!["src".into()],

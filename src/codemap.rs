@@ -309,6 +309,9 @@ pub fn render_codemap(
         }
     }
 
+    while out.ends_with("\n\n") {
+        out.pop();
+    }
     Ok(out)
 }
 

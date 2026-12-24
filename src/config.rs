@@ -139,6 +139,22 @@ pub struct ArchLintConfig {
     pub rules: Vec<ArchRule>,
     #[serde(default)]
     pub file_size: Option<FileSizeConfig>,
+    #[serde(default)]
+    pub comments: Option<CommentLintConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CommentLintConfig {
+    #[serde(default)]
+    pub max_block_lines: Option<usize>,
+    #[serde(default)]
+    pub forbid_banners: bool,
+    #[serde(default)]
+    pub check_doc_refs: bool,
+    #[serde(default)]
+    pub require_inline_tags: Vec<String>,
+    #[serde(default)]
+    pub allow_files: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -1,6 +1,7 @@
 mod archlint;
 mod audit;
 mod codemap;
+mod commentlint;
 mod config;
 mod deps;
 mod doclint;
