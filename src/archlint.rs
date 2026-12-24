@@ -130,26 +130,13 @@ pub fn collect_arch_violations(
                     if !entry.file_type().is_file() {
                         continue;
                     }
-                    let ext = entry
-                        .path()
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
-                        continue;
-                    }
                     let Ok(rel_path) = entry.path().strip_prefix(root) else {
                         continue;
                     };
                     let rel = rel_path.to_string_lossy().replace('\\', "/");
-                    if codemap_cfg
-                        .exclude_patterns
-                        .iter()
-                        .chain(fs_cfg.exclude_patterns.iter())
-                        .any(|p| rel.contains(p.as_str()))
-                    {
+                    let Some(ceiling) = file_size_budget(&rel, codemap_cfg, fs_cfg, false) else {
                         continue;
-                    }
+                    };
                     if !seen.insert(rel.clone()) {
                         continue;
                     }
@@ -157,11 +144,6 @@ pub fn collect_arch_violations(
                         continue;
                     };
                     let lines = src.lines().count();
-                    let ceiling = fs_cfg
-                        .allow_max
-                        .get(&rel)
-                        .copied()
-                        .unwrap_or(fs_cfg.max_lines);
                     if lines > ceiling {
                         violations.push(ArchViolation {
                             rule: "file-size".to_string(),
@@ -324,6 +306,34 @@ pub fn run_arch_lint(
         );
     }
     Err(format!("arch-lint found {} violation(s)", violations.len()))
+}
+
+pub fn file_size_budget(
+    file: &str,
+    codemap: &CodemapConfig,
+    size: &crate::config::FileSizeConfig,
+    include_explicit: bool,
+) -> Option<usize> {
+    let path = Path::new(file);
+    let allowed = size.allow_max.get(file).copied();
+    let scoped = matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("go" | "ts" | "tsx" | "mts" | "py" | "rs")
+    ) && codemap.include_dirs.iter().any(|dir| {
+        let dir = crate::gitdiff::repo_path(dir);
+        dir == "." || path.starts_with(dir)
+    });
+    if size.max_lines == 0
+        || !(scoped || include_explicit && allowed.is_some())
+        || codemap
+            .exclude_patterns
+            .iter()
+            .chain(&size.exclude_patterns)
+            .any(|pattern| file.contains(pattern))
+    {
+        return None;
+    }
+    Some(allowed.unwrap_or(size.max_lines))
 }
 
 pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {

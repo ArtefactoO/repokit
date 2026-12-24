@@ -29,7 +29,7 @@ chmod +x scripts/repokit
 | `repokit ratchet [--check]` | Tighten file-size allowances. With `--check`, report possible reductions and exit nonzero without writing. |
 | `repokit audit` | Report gaps in agent guides, hooks, CI and architectural coverage. |
 | `repokit impact --base origin/main [--brief]` | Show changed modules, transitive dependents, frontend API consumers and contract changes. Use `--brief` for a Markdown review brief with size-critical files and required reading. |
-| `repokit merge-codemap <base> <ours> <theirs> [output]` | Regenerate CODEMAP.md into Git's current-side file or an explicit output file. |
+| `repokit merge-codemap <base> <ours> <theirs> [output]` | Accept identical maps during a Git merge. With an explicit output path, regenerate a map from the current source tree. |
 | `repokit symbols <query>` | Search symbols in the source index. |
 | `repokit doctor` | Check configured developer tools. |
 
@@ -63,7 +63,7 @@ docs/CODEMAP.md merge=repokit-codemap
 git config merge.repokit-codemap.driver './scripts/repokit merge-codemap %O %A %B'
 ```
 
-The driver generates the map from the source files currently in the worktree. It exits nonzero if it sees merge conflict markers in indexed source files. Run `repokit sync` after resolving source conflicts to refresh the map from the final tree.
+The three-argument Git driver accepts identical input maps. When the maps differ it leaves the current-side file intact and returns a conflict. After resolving the source changes, run `repokit sync` and stage `docs/CODEMAP.md`. The explicit four-argument form runs standalone generation against the current source tree and aborts when it detects source conflict markers.
 
 ## Review a change
 
@@ -71,7 +71,7 @@ The driver generates the map from the source files currently in the worktree. It
 ./scripts/repokit impact --base origin/main --brief
 ```
 
-The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, files at 85% of their line budget or with an allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and new required fields carry a `BREAKING` marker. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
+The brief shows changed files and modules, transitive dependents, OpenAPI endpoint and schema changes, migration DDL, added or removed environment variable names, files at 85% of their line budget within the configured source directories or with an explicit allowance, affected frontend consumers, and relevant guides and ADRs. OpenAPI endpoint removals, removed schema fields, narrowed enums and newly required request fields carry a `BREAKING` marker. Newly required response-only fields are marked `[response]`. Required reading uses `[[impact.doc_owners]]`, nearby `AGENTS.md` files and ADR references found in changed files and their guides.
 
 ## CI integration
 

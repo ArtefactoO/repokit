@@ -1,8 +1,7 @@
 use crate::config::{Config, FileSizeConfig};
-use regex::Regex;
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 pub enum Reduction {
@@ -74,84 +73,90 @@ pub fn run(root: &Path, config_path: &Path, cfg: &Config, check: bool) -> Result
     }
     let raw = fs::read_to_string(config_path)
         .map_err(|e| format!("cannot read {}: {e}", config_path.display()))?;
+    let current: Config =
+        toml::from_str(&raw).map_err(|e| format!("cannot read current file-size budget: {e}"))?;
+    if current.arch_lint.file_size.as_ref().is_none_or(|current| {
+        current.max_lines != size.max_lines || current.allow_max != size.allow_max
+    }) {
+        return Err("file-size budget changed while ratcheting; run repokit ratchet again".into());
+    }
     let rewritten = rewrite(&raw, &edits)?;
-    let updated =
-        toml::from_str::<Config>(&rewritten).map_err(|e| format!("invalid ratchet result: {e}"))?;
-    let mut expected = size.allow_max.clone();
-    for (file, value) in edits {
-        if let Some(value) = value {
-            expected.insert(file, value);
-        } else {
-            expected.remove(&file);
-        }
-    }
-    if updated.arch_lint.file_size.as_ref().map(|s| &s.allow_max) != Some(&expected) {
-        return Err(
-            "ratchet could not update all entries in [arch_lint.file_size.allow_max]".into(),
-        );
-    }
-    replace_config(config_path, &raw, &rewritten)
+    crate::atomicfile::write(config_path, rewritten.as_bytes(), Some(raw.as_bytes()))
         .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
 }
 
-fn replace_config(path: &Path, original: &str, updated: &str) -> std::io::Result<()> {
-    let path = path.canonicalize()?;
-    let temporary = path.with_extension(format!("ratchet-{}.tmp", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    let result = (|| {
-        file.set_permissions(fs::metadata(&path)?.permissions())?;
-        file.write_all(updated.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        if fs::read_to_string(&path)? != original {
-            return Err(std::io::Error::other(
-                "configuration changed while ratcheting",
-            ));
-        }
-        fs::rename(&temporary, &path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+#[derive(Deserialize)]
+struct SourceConfig {
+    arch_lint: SourceArchLint,
+}
+
+#[derive(Deserialize)]
+struct SourceArchLint {
+    file_size: SourceFileSize,
+}
+
+#[derive(Deserialize)]
+struct SourceFileSize {
+    allow_max: BTreeMap<String, toml::Spanned<usize>>,
 }
 
 fn rewrite(raw: &str, edits: &BTreeMap<String, Option<usize>>) -> Result<String, String> {
-    let table =
-        Regex::new(r"^\s*\[\s*arch_lint\s*\.\s*file_size\s*\.\s*allow_max\s*\]\s*(?:#.*)?$")
-            .unwrap();
-    let assignment = Regex::new(r#"^([ \t]*)("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)[ \t]*=[ \t]*(\+?(?:0[xob])?[0-9A-Fa-f_]+)([ \t]*)(#[^\r\n]*)?(\r?\n)?$"#).unwrap();
-    let mut inside = false;
-    let mut output = String::new();
-    for line in raw.split_inclusive('\n') {
-        if line.trim_start().starts_with('[') {
-            inside = table.is_match(line.trim_end());
-        }
-        if inside {
-            if let Some(captures) = assignment.captures(line) {
-                let key = toml::from_str::<toml::Table>(&format!("{} = 0", &captures[2]))
-                    .map_err(|e| format!("invalid allow_max key: {e}"))?;
-                if let Some(edit) = key.keys().next().and_then(|path| edits.get(path)) {
-                    if let Some(lines) = edit {
-                        let span = captures.get(3).unwrap();
-                        output.push_str(&line[..span.start()]);
-                        output.push_str(&lines.to_string());
-                        output.push_str(&line[span.end()..]);
-                    } else if let Some(comment) = captures.get(5) {
-                        output.push_str(&captures[1]);
-                        output.push_str(comment.as_str());
-                        output.push_str(captures.get(6).map_or("", |m| m.as_str()));
-                    }
-                    continue;
-                }
+    // The parser supplies spans for the actual values, including quoted keys
+    // and inline tables. Example text inside multiline strings has no entry.
+    let source: SourceConfig =
+        toml::from_str(raw).map_err(|e| format!("cannot locate allow_max entries: {e}"))?;
+    let mut expected = toml::from_str::<toml::Value>(raw).map_err(|e| e.to_string())?;
+    let allow_max = expected["arch_lint"]["file_size"]["allow_max"]
+        .as_table_mut()
+        .unwrap();
+    let mut replacements = Vec::new();
+    for (file, edit) in edits {
+        let span = source
+            .arch_lint
+            .file_size
+            .allow_max
+            .get(file)
+            .ok_or_else(|| format!("allow_max entry disappeared: {file}"))?
+            .span();
+        if let Some(lines) = edit {
+            let lines = i64::try_from(*lines).map_err(|e| e.to_string())?;
+            allow_max.insert(file.clone(), toml::Value::Integer(lines));
+            replacements.push((span, lines.to_string()));
+        } else {
+            allow_max.remove(file);
+            let start = raw[..span.start].rfind('\n').map_or(0, |i| i + 1);
+            let end = raw[span.end..]
+                .find('\n')
+                .map_or(raw.len(), |i| span.end + i + 1);
+            let line = &raw[start..end];
+            let entry = toml::from_str::<toml::Table>(line).ok();
+            if !entry.is_some_and(|entry| entry.len() == 1 && entry.contains_key(file)) {
+                return Err(format!("cannot remove {file}: put the allow_max entry on its own line in [arch_lint.file_size.allow_max]"));
             }
+            let suffix = &raw[span.end..end];
+            let comment = suffix.find('#').map_or_else(String::new, |offset| {
+                let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+                format!("{}{}", &line[..indent], &suffix[offset..])
+            });
+            replacements.push((start..end, comment));
         }
-        output.push_str(line);
     }
-    Ok(output)
+    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut updated = raw.to_owned();
+    for (range, value) in replacements {
+        updated.replace_range(range, &value);
+    }
+    let parsed = toml::from_str::<toml::Value>(&updated)
+        .map_err(|e| format!("invalid ratchet result: {e}"))?;
+    // Canonical serialization also compares valid TOML NaN values.
+    if toml::to_string(&expected).map_err(|e| e.to_string())?
+        != toml::to_string(&parsed).map_err(|e| e.to_string())?
+    {
+        return Err(
+            "ratchet result would change TOML outside the selected allow_max entries".into(),
+        );
+    }
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -166,5 +171,36 @@ mod tests {
             rewrite(raw, &edits).unwrap(),
             "[arch_lint.file_size.allow_max] # budget\r\n# keep\r\n  \"src/a.rs\" = 800  # shrink\r\n  # keep note\r\n\"src/c.rs\" = 600\r\n\r\n[other]\r\n\"src/a.rs\" = 1000\r\n"
         );
+    }
+    #[test]
+    fn edits_only_real_spans_outside_both_multiline_string_styles() {
+        let raw = r####"
+['arch_lint'.'file_size'.'allow_max']
+"src/foo.go" = 700 # real
+[codemap.module_notes]
+basic = """
+[arch_lint.file_size.allow_max]
+"src/foo.go" = 900
+"""
+literal = '''
+[arch_lint.file_size.allow_max]
+"src/foo.go" = 950
+'''
+unknown = nan
+"####;
+        let edits = BTreeMap::from([("src/foo.go".into(), Some(3))]);
+        let changed = rewrite(raw, &edits).unwrap();
+        assert_eq!(changed, raw.replace("700 # real", "3 # real"));
+    }
+
+    #[test]
+    fn safely_tightens_inline_values_and_rejects_inline_removal() {
+        let raw =
+            r#"arch_lint.file_size.allow_max = { 'src/foo.go' = 700, 'src/bar.go' = 900 } # keep"#;
+        let edits = BTreeMap::from([("src/foo.go".into(), Some(3))]);
+        assert_eq!(rewrite(raw, &edits).unwrap(), raw.replace("700", "3"));
+        assert!(rewrite(raw, &BTreeMap::from([("src/foo.go".into(), None)]))
+            .unwrap_err()
+            .contains("own line"));
     }
 }

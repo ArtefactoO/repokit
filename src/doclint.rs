@@ -40,7 +40,8 @@ pub fn collect_doc_lint_issues(
 
     let mut issues = Vec::new();
 
-    for path in &files {
+    for doc in &files {
+        let path = &doc.preferred.1;
         let rel = path
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -56,29 +57,30 @@ pub fn collect_doc_lint_issues(
 
         // Line budget for AGENTS.md files prevents unbounded bloat
         let line_count = content.lines().count();
-        if rel == "AGENTS.md" {
-            if let Some(limit) = cfg.doc_lint.max_agents_lines {
-                if line_count > limit {
-                    issues.push(LintIssue {
-                        file: rel.clone(),
-                        code: "agents_bloat",
-                        message: format!(
-                            "root AGENTS.md has {line_count} lines (budget: {limit}); move details to domain docs or ADR"
-                        ),
-                    });
-                }
-            }
-        } else if rel.ends_with("/AGENTS.md") {
-            if let Some(limit) = cfg.doc_lint.max_domain_agents_lines {
-                if line_count > limit {
-                    issues.push(LintIssue {
-                        file: rel.clone(),
-                        code: "agents_bloat",
-                        message: format!(
-                            "domain AGENTS.md has {line_count} lines (budget: {limit}); keep only local invariants and commands"
-                        ),
-                    });
-                }
+        for name in &doc.names {
+            let (limit, label, advice) = if name == "AGENTS.md" {
+                (
+                    cfg.doc_lint.max_agents_lines,
+                    "root",
+                    "move details to domain docs or ADR",
+                )
+            } else if name.ends_with("/AGENTS.md") {
+                (
+                    cfg.doc_lint.max_domain_agents_lines,
+                    "domain",
+                    "keep only local invariants and commands",
+                )
+            } else {
+                continue;
+            };
+            if let Some(limit) = limit.filter(|&limit| line_count > limit) {
+                issues.push(LintIssue {
+                    file: name.clone(),
+                    code: "agents_bloat",
+                    message: format!(
+                        "{label} AGENTS.md has {line_count} lines (budget: {limit}); {advice}"
+                    ),
+                });
             }
         }
 
@@ -201,7 +203,12 @@ pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), 
     Err(format!("doc-lint found {} issue(s)", issues.len()))
 }
 
-fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, String> {
+struct DocFile {
+    preferred: (bool, PathBuf),
+    names: Vec<String>,
+}
+
+fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, String> {
     if patterns.is_empty() {
         return Ok(Vec::new());
     }
@@ -237,16 +244,19 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>, S
                 .canonicalize()
                 .map_err(|e| format!("cannot resolve {}: {e}", entry.path().display()))?;
             let candidate = (symlink, entry.path().to_path_buf());
-            let preferred = matched
-                .entry(canonical)
-                .or_insert_with(|| candidate.clone());
-            if candidate < *preferred {
-                *preferred = candidate;
+            let doc = matched.entry(canonical).or_insert_with(|| DocFile {
+                preferred: candidate.clone(),
+                names: Vec::new(),
+            });
+            doc.names.push(rel_str);
+            if candidate < doc.preferred {
+                doc.preferred = candidate;
             }
         }
     }
-    let mut out: Vec<_> = matched.into_values().map(|(_, path)| path).collect();
-    out.sort();
+    let mut out: Vec<_> = matched.into_values().collect();
+    out.sort_by(|a, b| a.preferred.1.cmp(&b.preferred.1));
+
     Ok(out)
 }
 
@@ -420,11 +430,19 @@ mod tests {
         std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
         assert_eq!(
-            collect_doc_files(&root, &["CLAUDE.md".into()]).unwrap(),
+            collect_doc_files(&root, &["CLAUDE.md".into()])
+                .unwrap()
+                .into_iter()
+                .map(|doc| doc.preferred.1)
+                .collect::<Vec<_>>(),
             vec![root.join("CLAUDE.md")]
         );
         assert_eq!(
-            collect_doc_files(&root, &["**/*.md".into()]).unwrap(),
+            collect_doc_files(&root, &["**/*.md".into()])
+                .unwrap()
+                .into_iter()
+                .map(|doc| doc.preferred.1)
+                .collect::<Vec<_>>(),
             vec![root.join("AGENTS.md")]
         );
         fs::remove_dir_all(root).unwrap();

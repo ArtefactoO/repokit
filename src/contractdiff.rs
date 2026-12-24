@@ -1,8 +1,8 @@
 use crate::config::CodemapConfig;
 use crate::gitdiff::git;
+use crate::openapidiff::openapi_diff;
 use crate::sql::{
-    self, column_action, column_definition, has_top_level, identifier, skip, starts, table,
-    top_level,
+    self, column_action, column_definition, has_top_level, skip, starts, table, top_level,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -28,23 +28,16 @@ pub fn collect(
     if openapi.is_none() && env.is_none() && migrations.is_empty() {
         return Ok(Vec::new());
     }
-    let base = match git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{}^{{commit}}", base.unwrap_or("HEAD")),
-        ],
-    ) {
-        Ok(hash) => Some(String::from_utf8_lossy(&hash).trim().to_owned()),
-        Err(_) if base.is_none() => None,
-        Err(e) => return Err(e),
-    };
     let read = |path: &str| -> Result<_, String> {
-        let old = match &base {
-            Some(commit) if !git(root, &["ls-tree", "-z", commit, "--", path])?.is_empty() => {
-                let bytes = git(root, &["show", &format!("{commit}:{path}")])?;
+        let old = match base {
+            Some(commit)
+                if !git(
+                    root,
+                    &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+                )?
+                .is_empty() =>
+            {
+                let bytes = git(root, &["show", &format!("{commit}:./{path}")])?;
                 Some(String::from_utf8(bytes).map_err(|e| format!("{path} at {commit}: {e}"))?)
             }
             _ => None,
@@ -96,106 +89,12 @@ pub fn collect(
     Ok(groups)
 }
 
-fn keys(value: &Value) -> BTreeSet<&str> {
-    value
-        .as_object()
-        .into_iter()
-        .flat_map(|map| map.keys().map(String::as_str))
-        .collect()
-}
-
-fn routes(value: &Value) -> BTreeSet<(String, &str)> {
-    let mut entries = BTreeSet::new();
-    for path in keys(&value["paths"]) {
-        for method in [
-            "get", "put", "post", "delete", "options", "head", "patch", "trace",
-        ] {
-            if value["paths"][path][method].is_object() {
-                entries.insert((method.to_ascii_uppercase(), path));
-            }
-        }
-    }
-    entries
-}
-
-fn openapi_diff(old: &Value, new: &Value) -> Vec<String> {
-    let before = routes(old);
-    let after = routes(new);
-    let mut changes = Vec::new();
-    for (method, path) in before.difference(&after) {
-        changes.push(format!("- {method} {path} [BREAKING]"));
-    }
-    for (method, path) in after.difference(&before) {
-        changes.push(format!("+ {method} {path}"));
-    }
-    let old = &old["components"]["schemas"];
-    let new = &new["components"]["schemas"];
-    let before = keys(old);
-    let after = keys(new);
-    for schema in before.difference(&after) {
-        changes.push(format!("- schema {schema} [BREAKING]"));
-    }
-    for schema in after.difference(&before) {
-        changes.push(format!("+ schema {schema}"));
-    }
-    for schema in before.intersection(&after) {
-        schema_diff(schema, &old[schema], &new[schema], &mut changes);
-    }
-    changes
-}
-
-fn strings(value: &Value) -> BTreeSet<&str> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect()
-}
-
-fn schema_diff(name: &str, old: &Value, new: &Value, changes: &mut Vec<String>) {
-    let old_props = &old["properties"];
-    let new_props = &new["properties"];
-    let before = keys(old_props);
-    let after = keys(new_props);
-    for prop in before.difference(&after) {
-        changes.push(format!("- field {name}.{prop} [BREAKING]"));
-    }
-    for prop in after.difference(&before) {
-        changes.push(format!("+ field {name}.{prop}"));
-    }
-    let old_required = strings(&old["required"]);
-    let new_required = strings(&new["required"]);
-    for prop in new_required.difference(&old_required) {
-        changes.push(format!("+ required {name}.{prop} [BREAKING]"));
-    }
-    if let Some(enumeration) = new["enum"].as_array() {
-        if old["enum"]
-            .as_array()
-            .is_none_or(|previous| previous.iter().any(|value| !enumeration.contains(value)))
-        {
-            changes.push(format!("~ narrowed enum {name} [BREAKING]"));
-        }
-    }
-    for prop in before.intersection(&after) {
-        schema_diff(
-            &format!("{name}.{prop}"),
-            &old_props[prop],
-            &new_props[prop],
-            changes,
-        );
-    }
-    if old["items"].is_object() && new["items"].is_object() {
-        schema_diff(&format!("{name}[]"), &old["items"], &new["items"], changes);
-    }
-}
-
 fn sql_changes(src: &str) -> BTreeSet<String> {
     let mut changes = BTreeSet::new();
     for statement in sql::up_statements(src) {
         let tokens = &statement.tokens;
         if let Some((name, body)) = table(tokens, "create") {
-            changes.insert(format!("CREATE TABLE {name}"));
+            let mut columns = Vec::new();
             if starts(body, &["("]) {
                 let mut depth = 1usize;
                 if let Some(end) = body.iter().enumerate().skip(1).find_map(|(i, token)| {
@@ -208,27 +107,27 @@ fn sql_changes(src: &str) -> BTreeSet<String> {
                     (depth == 0).then_some(i)
                 }) {
                     for definition in top_level(&body[1..end], ",") {
-                        if let Some((column, _)) = column_definition(definition) {
-                            changes.insert(format!("ADD COLUMN {name}.{column}"));
+                        if let Some((column, tail)) = column_definition(definition) {
+                            columns.push(format!("{column} {}", tail.join(" ")));
                         }
                         record_check(&mut changes, &name, definition);
                     }
                 }
             }
-        }
-        if let Some((first, rest)) = table(tokens, "drop") {
-            changes.insert(format!("DROP TABLE {first}"));
-            for part in top_level(rest, ",").into_iter().skip(1) {
-                if let Some((name, _)) = identifier(part) {
-                    changes.insert(format!("DROP TABLE {name}"));
-                }
+            if columns.is_empty() {
+                changes.insert(format!("CREATE TABLE {name}"));
+            } else {
+                changes.insert(format!("CREATE TABLE {name} ({})", columns.join(", ")));
             }
+        }
+        for name in sql::dropped_tables(tokens) {
+            changes.insert(format!("DROP TABLE {name}"));
         }
         if let Some((name, actions)) = table(tokens, "alter") {
             for action in top_level(actions, ",") {
                 for (keyword, label) in [("add", "ADD"), ("drop", "DROP"), ("alter", "ALTER")] {
                     if let Some((column, tail)) = column_action(action, keyword) {
-                        let description = if keyword == "alter" {
+                        let description = if !tail.is_empty() {
                             format!(" {}", tail.join(" "))
                         } else {
                             String::new()
@@ -290,7 +189,7 @@ mod tests {
                 "+ schema Extra",
                 "- field Item.old [BREAKING]",
                 "+ field Item.new",
-                "+ required Item.new [BREAKING]",
+                "+ required Item.new [usage unknown]",
                 "~ narrowed enum Item.kind [BREAKING]",
             ]
         );
@@ -302,9 +201,9 @@ mod tests {
         let new = "CREATE TABLE new (id int CHECK (id > 0)); ALTER TABLE entry ADD a int, DROP COLUMN b, ALTER c SET NOT NULL; DROP TABLE old;\n-- +goose Down\nDROP TABLE new;";
         let diff = sql_diff(old, new);
         for expected in [
-            "- CREATE TABLE old",
-            "+ CREATE TABLE new",
-            "+ ADD COLUMN entry.a",
+            "- CREATE TABLE old (id int)",
+            "+ CREATE TABLE new (id int check ( id > 0 ))",
+            "+ ADD COLUMN entry.a int",
             "+ DROP COLUMN entry.b",
             "+ ALTER COLUMN entry.c set not null",
             "+ DROP TABLE old",
@@ -320,6 +219,20 @@ mod tests {
         assert_eq!(
             env_diff("OLD=hidden\nUP=before", "export NEW=secret\nUP=after"),
             ["- OLD", "+ NEW"]
+        );
+    }
+    #[test]
+    fn shows_ddl_context_and_definition_changes() {
+        let old = "CREATE TABLE t (id int); ALTER TABLE u ADD COLUMN a int;";
+        let new = "CREATE TABLE t (id bigint NOT NULL, identity uuid); ALTER TABLE u ADD COLUMN a text NOT NULL;";
+        assert_eq!(
+            sql_diff(old, new),
+            [
+                "- ADD COLUMN u.a int",
+                "- CREATE TABLE t (id int)",
+                "+ ADD COLUMN u.a text not null",
+                "+ CREATE TABLE t (id bigint not null, identity uuid)",
+            ]
         );
     }
 }

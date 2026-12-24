@@ -131,11 +131,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                 continue;
             };
 
-            if check_conflicts
-                && src
-                    .lines()
-                    .any(|line| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> "))
-            {
+            if check_conflicts && has_conflict_block(&src) {
                 return Err(format!("unresolved merge conflict in {rel}"));
             }
 
@@ -145,7 +141,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
 
-            let (doc_comment, file_symbols) = parse_file(lang, &rel, &src)?;
+            let (doc_comment, file_symbols) = parse_file(lang, &rel, &src, check_conflicts)?;
 
             let module = index
                 .modules
@@ -209,6 +205,56 @@ impl Lang {
     }
 }
 
+fn has_conflict_block(src: &str) -> bool {
+    let mut start = None;
+    let mut separated = false;
+    for line in src.lines() {
+        let Some(marker) = line.as_bytes().first().copied() else {
+            continue;
+        };
+        if !matches!(marker, b'<' | b'=' | b'>') {
+            continue;
+        }
+        let width = line.bytes().take_while(|&b| b == marker).count();
+        if !line[width..].starts_with(' ') && !line[width..].is_empty() {
+            continue;
+        }
+        match marker {
+            b'<' => {
+                start = Some(width);
+                separated = false;
+            }
+            b'=' if start == Some(width) && line[width..].is_empty() => separated = true,
+            b'>' if start == Some(width) && separated => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn bare_merge_separator(src: &str, root: Node<'_>) -> bool {
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if marker.len() >= 7 && marker.bytes().all(|b| b == b'=') {
+            let mut node = root.descendant_for_byte_range(offset, offset + marker.len());
+            let mut literal = false;
+            while let Some(current) = node {
+                if current.kind().contains("string") || current.kind().contains("comment") {
+                    literal = true;
+                    break;
+                }
+                node = current.parent();
+            }
+            if !literal {
+                return true;
+            }
+        }
+        offset += line.len();
+    }
+    false
+}
+
 fn detect_lang(path: &Path) -> Option<Lang> {
     lang_for_ext(path.extension()?.to_str()?)
 }
@@ -247,7 +293,12 @@ fn language(lang: Lang) -> tree_sitter::Language {
     }
 }
 
-fn parse_file(lang: Lang, rel: &str, src: &str) -> Result<(Option<String>, Vec<Symbol>), String> {
+fn parse_file(
+    lang: Lang,
+    rel: &str,
+    src: &str,
+    check_conflicts: bool,
+) -> Result<(Option<String>, Vec<Symbol>), String> {
     let mut parser = Parser::new();
     parser
         .set_language(&language(lang))
@@ -257,6 +308,9 @@ fn parse_file(lang: Lang, rel: &str, src: &str) -> Result<(Option<String>, Vec<S
         return Ok((None, Vec::new()));
     };
     let root = tree.root_node();
+    if check_conflicts && root.has_error() && bare_merge_separator(src, root) {
+        return Err(format!("unresolved merge conflict in {rel}"));
+    }
 
     let result = match lang {
         Lang::Go => extract_go(root, rel, src),
@@ -651,6 +705,7 @@ mod tests {
             Lang::Go,
             "a.go",
             "// Package a does things.\npackage a\ntype Store interface{}\ntype Server struct{}\nfunc New() {}\nfunc (s *Server) Handle() {}\nfunc helper() {}\n",
+            false,
         )
         .unwrap();
         let go_names: Vec<_> = go_syms
@@ -667,6 +722,7 @@ mod tests {
             Lang::Tsx,
             "App.tsx",
             "export interface Props { id: string }\nexport default function App() { return <div/> }\nexport const helper = () => 1;\nfunction priv() {}\n",
+            false,
         )
         .unwrap();
         let ts_names: Vec<_> = ts_syms
@@ -682,6 +738,7 @@ mod tests {
             Lang::Python,
             "svc.py",
             "\"\"\"Catalog service.\"\"\"\nclass Catalog:\n    pass\n@dec\ndef load_items():\n    pass\ndef _internal():\n    pass\n",
+            false,
         )
         .unwrap();
         assert_eq!(py_doc.as_deref(), Some("Catalog service."));
@@ -697,6 +754,7 @@ mod tests {
             Lang::Rust,
             "lib.rs",
             "//! Core engine.\npub trait Engine {}\npub struct Kernel;\npub fn boot() {}\nfn secret() {}\n",
+            false,
         )
         .unwrap();
         assert_eq!(rs_doc.as_deref(), Some("Core engine."));

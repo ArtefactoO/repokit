@@ -95,6 +95,7 @@ pub fn check_comments(
                         check_adrs: codemap_cfg.adrs_dir.is_some(),
                         changes,
                         file: &rel,
+                        python: ext == "py",
                     };
                     ctx.check(&block, &mut violations);
                 }
@@ -111,23 +112,28 @@ static BANNER: LazyLock<Regex> = LazyLock::new(|| {
 static CODE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?x)^(?:
-         (?:func|fn|def)\s+\w+\s*(?:\[[^\]]+\]\s*)?\(
+         (?:func|fn|def|function)\s+\w+\s*(?:\[[^\]]+\]\s*)?\(
         |func\s*\([^)]*\)\s*\w+\s*\(
         |type\s+\w+\s+struct\b
-        |return(?:\s+.+)?;
-        |(?:const|let|var)\s+\w+(?:\s*:\s*[^=]+)?\s*=\s*\S
+        |return(?:\s+(?:[-+\w.]+|[^;]*[()'=\x22!<>+*/][^;]*))?;\s*$
+        |(?:const|let|var)\s+(?:mut\s+)?\w+(?:\s*:\s*[^=]+)?\s*=\s*\S
         |export\s+(?:default\s+)?(?:function|const|class|type|interface)\s+\w+
         |import\s+.+\s+from\s+['\x22]
         |pub\s+(?:fn|struct|enum)\s+\w+
         |(?:if|for)\s*\(.+\)\s*\{
         |class\s+\w+(?:\s+(?:extends|implements)\s+\w+)?\s*\{
-        |[\w.]+(?:\?\.)?\([^;]*\)\s*[;{]
-        |[\w.]+\s*(?::=|=)\s*.+[;{]
-        |[\w.]+\s*:=\s*\S
+        |[\w.]+(?:\?\.)?!?\([^;]*\)\s*[;{]\s*$
+        |[\w.]+\s*=\s*.+[;{]\s*$
+        |\w+(?:\s*,\s*\w+)*\s*:=\s*\S
         |if\s+\w+\s*!=\s*nil\s*\{
-    )\s*",
+    )",
     )
     .unwrap()
+});
+
+static PY_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\([^;]*\)|[A-Za-z_]\w*\s*=\s*[^=;\s][^;]*)$")
+        .unwrap()
 });
 
 struct Comment<'a> {
@@ -216,6 +222,7 @@ struct CommentContext<'a> {
     check_adrs: bool,
     changes: Option<&'a Changes>,
     file: &'a str,
+    python: bool,
 }
 
 impl CommentContext<'_> {
@@ -287,7 +294,7 @@ impl CommentContext<'_> {
             if self.cfg.forbid_commented_code
                 && !block.doc
                 && !is_directive(body)
-                && CODE.is_match(body)
+                && (CODE.is_match(body) || self.python && PY_CODE.is_match(body))
             {
                 add(
                     line,
@@ -480,5 +487,51 @@ function run() {
             ["comment-dead-doc-ref", "comment-banner", "commented-code"]
         );
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn recognizes_language_specific_disabled_code_without_matching_prose() {
+        for prose in [
+            "return early if already closed; this is intentional.",
+            "return nil on timeout",
+            "return to the main section;",
+            "Получить(значение); затем обновить индекс.",
+            "if user is authenticated, continue",
+        ] {
+            assert!(!CODE.is_match(prose) && !PY_CODE.is_match(prose), "{prose}");
+        }
+        for code in [
+            "data, err := read()",
+            "function f() { return false; }",
+            "let mut x = Vec::new();",
+            "println!(\"Привет\");",
+            "return false;",
+        ] {
+            assert!(CODE.is_match(code), "{code}");
+        }
+        let source = "# print(\"🌟\")\n# a = 3\nprint(0)\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language_for_ext("py").unwrap())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let config = CodemapConfig::default();
+        let refs = DocRefs::new(Path::new("."), &config);
+        let cfg = CommentLintConfig {
+            forbid_commented_code: true,
+            ..Default::default()
+        };
+        let ctx = CommentContext {
+            cfg: &cfg,
+            references: &refs,
+            check_adrs: false,
+            changes: None,
+            file: "a.py",
+            python: true,
+        };
+        let mut found = Vec::new();
+        for block in comment_blocks(tree.root_node(), source) {
+            ctx.check(&block, &mut found);
+        }
+        assert_eq!(found.len(), 2);
     }
 }

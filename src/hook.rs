@@ -72,7 +72,7 @@ pub fn run_hook_stop(
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
-            fs::write(&out_path, &rendered)
+            crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
         } else {
             details.push(format!(
@@ -81,12 +81,27 @@ pub fn run_hook_stop(
         }
     }
 
-    let (_, doc_issues) = collect_doc_lint_issues(root, cfg, index)?;
+    let doc_issues = match collect_doc_lint_issues(root, cfg, index) {
+        Ok((_, issues)) => issues,
+        Err(err) if format == HookFormat::Agy => {
+            details.push(format!("[doc-lint] {err}"));
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
     for iss in doc_issues {
         details.push(format!("[doc:{}] {}: {}", iss.code, iss.file, iss.message));
     }
 
-    let arch_violations = collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps, None)?;
+    let arch_violations =
+        match collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps, None) {
+            Ok(violations) => violations,
+            Err(err) if format == HookFormat::Agy => {
+                details.push(format!("[arch-lint] {err}"));
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
     for v in arch_violations {
         details.push(format!(
             "[arch:{}] {}:{}: {}",

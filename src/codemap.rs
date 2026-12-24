@@ -365,7 +365,7 @@ pub fn run_codemap(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(&out_path, &rendered)
+    crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     println!(
         "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
@@ -381,5 +381,15 @@ pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), Str
     let index = crate::indexer::build_merge_index(root, &cfg.codemap)?;
     let deps = crate::deps::build_dep_graph(root, &cfg.codemap, &index)?;
     let rendered = render_codemap(root, cfg, &index, &deps)?;
-    fs::write(output, rendered).map_err(|e| format!("failed to write {}: {e}", output.display()))
+    crate::atomicfile::write(output, rendered.as_bytes(), None)
+        .map_err(|e| format!("failed to write {}: {e}", output.display()))
+}
+
+pub fn merge_driver(ours: &Path, theirs: &Path) -> Result<(), String> {
+    let read =
+        |path: &Path| fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+    if read(ours)? == read(theirs)? {
+        return Ok(());
+    }
+    Err("CODEMAP.md needs regeneration. Resolve source conflicts, run repokit sync, then stage the map.".into())
 }

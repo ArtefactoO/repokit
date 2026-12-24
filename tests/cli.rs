@@ -13,8 +13,8 @@ impl Repo {
         repo
     }
 
-    fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+    fn git_output(&self, args: &[&str]) -> Output {
+        Command::new("git")
             .args([
                 "-c",
                 "user.name=Repokit Tests",
@@ -28,7 +28,11 @@ impl Repo {
             .args(args)
             .current_dir(&self.0)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = self.git_output(args);
         assert!(
             output.status.success(),
             "git {args:?}: {}",
@@ -222,16 +226,32 @@ fn merge_codemap_writes_requested_output_and_preserves_input_on_conflict() {
         .repokit(&["merge-codemap", "base", "ours", "theirs"])
         .status
         .success());
-    assert_eq!(fs::read_to_string(repo.0.join("ours")).unwrap(), generated);
+    assert_eq!(
+        fs::read_to_string(repo.0.join("ours")).unwrap(),
+        "placeholder"
+    );
+    for conflict in [
+        "<<<<<<< ours\npub fn ours() {}\n=======\npub fn theirs() {}\n>>>>>>> branch\n",
+        "<<<<<<<\npub fn ours() {}\n=======\npub fn theirs() {}\n>>>>>>>\n",
+        "<<<<<<<<<< ours\npub fn ours() {}\n==========\npub fn theirs() {}\n>>>>>>>>>>\n",
+        "<<< ours\npub fn ours() {}\n===\npub fn theirs() {}\n>>>\n",
+        "pub fn hello() {}\n=======\n",
+    ] {
+        repo.file("src/mod/mod.rs", conflict);
+        assert!(!repo
+            .repokit(&["merge-codemap", "base", "ours", "theirs", "out"])
+            .status
+            .success());
+        assert_eq!(fs::read_to_string(repo.0.join("out")).unwrap(), generated);
+    }
     repo.file(
         "src/mod/mod.rs",
-        "<<<<<<< ours\npub fn ours() {}\n=======\npub fn theirs() {}\n>>>>>>> branch\n",
+        "const MESSAGE: &str = r\x22\n=======\n\x22;\n",
     );
-    assert!(!repo
-        .repokit(&["merge-codemap", "base", "ours", "theirs"])
+    assert!(repo
+        .repokit(&["merge-codemap", "base", "ours", "theirs", "out"])
         .status
         .success());
-    assert_eq!(fs::read_to_string(repo.0.join("ours")).unwrap(), generated);
 }
 
 #[test]
@@ -268,4 +288,334 @@ max_lines = 2
     assert!(config.contains("\"src/large.rs\" = 3 # tighten"));
     assert!(!config.contains("src/gone.rs"));
     assert!(repo.repokit(&["ratchet", "--check"]).status.success());
+}
+
+#[test]
+fn git_merge_leaves_distinct_maps_unmerged_until_sync() {
+    let repo = Repo::new("real-merge");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'merge'\n[codemap]\ninclude_dirs = ['src']\n",
+    );
+    repo.file(".gitattributes", "docs/CODEMAP.md merge=repokit-codemap\n");
+    let driver = format!(
+        "'{}' merge-codemap %O %A %B",
+        env!("CARGO_BIN_EXE_repokit").replace('\'', "'\\''")
+    );
+    repo.git(&["config", "merge.repokit-codemap.driver", &driver]);
+    repo.file("src/mod/a.rs", "pub fn base() {}\n");
+    assert!(repo.repokit(&["sync"]).status.success());
+    repo.commit();
+    repo.git(&["branch", "side"]);
+    let branch = repo.git(&["branch", "--show-current"]);
+    repo.file("src/mod/a.rs", "pub fn ours() {}\n");
+    assert!(repo.repokit(&["sync"]).status.success());
+    repo.commit();
+    let ours = fs::read(repo.0.join("docs/CODEMAP.md")).unwrap();
+    repo.git(&["checkout", "side"]);
+    repo.file("src/mod/b.rs", "pub fn incoming() {}\n");
+    assert!(repo.repokit(&["sync"]).status.success());
+    repo.commit();
+    repo.git(&["checkout", &branch]);
+    let result = repo.git_output(&["merge", "--no-commit", "side"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("run repokit sync"));
+    assert!(repo
+        .git(&["status", "--porcelain"])
+        .contains("UU docs/CODEMAP.md"));
+    assert_eq!(fs::read(repo.0.join("docs/CODEMAP.md")).unwrap(), ours);
+    assert!(repo.repokit(&["sync"]).status.success());
+    let merged = fs::read_to_string(repo.0.join("docs/CODEMAP.md")).unwrap();
+    assert!(merged.contains("ours") && merged.contains("incoming"));
+    repo.git(&["add", "docs/CODEMAP.md"]);
+    assert!(repo.repokit(&["check"]).status.success());
+}
+
+#[test]
+fn impact_never_discloses_multiline_env_values_in_either_mode() {
+    let repo = Repo::new("env-privacy");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'env'\n[codemap]\nenv_file = './.env.example'\n",
+    );
+    let base = repo.commit();
+    repo.file(".env.example", "MULTI=\"hello\\\"\nSYNTHETIC_VALUE==\nlast\"\nexport SINGLE='first\nPRIVATE_VALUE=x\nlast'\nTRAILING=part\\\nCONTINUATION=fake\nCOMBINED=prefix\"first\nCONCAT_FRAGMENT=secret\nlast\"\\\nAFTER_CLOSING_QUOTE=secret\nINVALID KEY=bad\nNEXT=ok\n");
+    for extra in [vec![], vec!["--brief"]] {
+        let mut args = vec!["impact", "--base", &base];
+        args.extend(extra);
+        let output = repo.repokit(&args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success());
+        for actual in ["+ MULTI", "+ SINGLE", "+ TRAILING", "+ COMBINED", "+ NEXT"] {
+            assert!(stdout.contains(actual), "{stdout}");
+        }
+        for hidden in [
+            "SYNTHETIC_VALUE",
+            "PRIVATE_VALUE",
+            "CONTINUATION",
+            "CONCAT_FRAGMENT",
+            "AFTER_CLOSING_QUOTE",
+            "INVALID KEY",
+        ] {
+            assert!(!stdout.contains(hidden), "{stdout}");
+        }
+    }
+    let base = repo.commit();
+    fs::remove_file(repo.0.join(".env.example")).unwrap();
+    for extra in [vec![], vec!["--brief"]] {
+        let mut args = vec!["impact", "--base", &base];
+        args.extend(extra);
+        let output = repo.repokit(&args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success());
+        assert!(
+            stdout.contains("- MULTI") && stdout.contains("- SINGLE"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("SYNTHETIC_VALUE") && !stdout.contains("PRIVATE_VALUE"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn multiline_typescript_imports_enforce_boundary_and_cycle_rules() {
+    let repo = Repo::new("ts-edges");
+    repo.file(
+        ".repokit.toml",
+        r#"
+[project]
+name = "dependencies"
+[codemap]
+include_dirs = ["src"]
+[arch_lint]
+forbid_cycles = true
+[[arch_lint.rules]]
+name = "api-boundary"
+from = ["src/a/**"]
+forbid_imports = ["src/b"]
+allow_files = ["src/a/ws.ts"]
+"#,
+    );
+    repo.file(
+        "src/a/ws.ts",
+        "import { b } from '../b/x';\nexport const a = b;\n",
+    );
+    repo.file(
+        "src/b/x.ts",
+        "import { a } from '../a/ws';\nexport const b = a;\n",
+    );
+    assert!(repo.repokit(&["arch-lint"]).status.success());
+    repo.file(
+        "src/a/other.tsx",
+        r#"
+import {
+    b
+} from "../b/x";
+export {
+    b
+} from "../b/x";
+export async function lazy() {
+    return import(
+        "../b/x"
+    );
+}
+const test = "import {a} from '../b/ignored'";
+"#,
+    );
+    let output = repo.repokit(&["arch-lint"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for line in [2, 5, 9] {
+        assert!(
+            stderr.contains(&format!("src/a/other.tsx:{line}: forbidden import")),
+            "{stderr}"
+        );
+    }
+    assert_eq!(stderr.matches("forbidden import").count(), 3);
+    assert!(stderr.contains("module-cycle"), "{stderr}");
+    let audit = repo.repokit(&["audit"]);
+    assert!(String::from_utf8_lossy(&audit.stdout).contains("src/a -> src/b -> src/a"));
+}
+
+#[test]
+fn normalized_sql_paths_are_checked_and_missing_directories_error() {
+    let repo = Repo::new("sql-paths");
+    let config = "[project]\nname = 'sql'\n[codemap]\nmigrations_dir = './migrations'\n[arch_lint.sql_safety]\nmigrations_dir = '././migrations'\nonly_changed = true\n";
+    repo.file(".repokit.toml", config);
+    let base = repo.commit();
+    let result = repo.repokit(&["arch-lint"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("migrations directory does not exist"));
+    repo.file("migrations/a.SQL", "DROP TABLE live;");
+    let result = repo.repokit(&["arch-lint"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("sql-drop-table"));
+    let result = repo.repokit(&["impact", "--base", &base, "--brief"]);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("DROP TABLE live"));
+}
+
+#[test]
+fn impact_uses_merge_base_for_every_renamed_or_deleted_contract() {
+    let repo = Repo::new("merge-base");
+    repo.file(".repokit.toml", "[project]\nname = 'merge-base'\n[codemap]\nopenapi = './openapi.json'\nenv_file = './.env.example'\nmigrations_dir = 'migrations'\n");
+    repo.file("openapi.json", r#"{"paths":{"/common":{"get":{}}}}"#);
+    repo.file(".env.example", "COMMON=fake\n");
+    repo.file("migrations/common.sql", "CREATE TABLE common (id int);");
+    let base = repo.commit();
+    let branch = repo.git(&["branch", "--show-current"]);
+    repo.git(&["checkout", "-b", "upstream"]);
+    repo.file("openapi.json", r#"{"paths":{"/upstream":{"get":{}}}}"#);
+    repo.file(".env.example", "UPSTREAM=fake\n");
+    repo.file("migrations/common.sql", "CREATE TABLE upstream (id int);");
+    repo.commit();
+    repo.git(&["checkout", &branch]);
+    repo.file("openapi.json", r#"{"paths":{"/feature":{"get":{}}}}"#);
+    repo.file(".env.example", "FEATURE=fake\n");
+    fs::remove_file(repo.0.join("migrations/common.sql")).unwrap();
+    repo.commit();
+    for base in ["upstream", &base] {
+        let output = repo.repokit(&["impact", "--base", base, "--brief"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for expected in [
+            "- GET /common [BREAKING]",
+            "+ GET /feature",
+            "- COMMON",
+            "+ FEATURE",
+            "- CREATE TABLE common (id int)",
+        ] {
+            assert!(stdout.contains(expected), "{stdout}");
+        }
+        assert!(!stdout.contains("upstream"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_comment_after_typechange_keeps_correct_file_and_line() {
+    let repo = Repo::new("typechange");
+    repo.file(".repokit.toml", "[project]\nname = 'typechange'\n[codemap]\ninclude_dirs = ['src']\n[arch_lint.comments]\nforbid_commented_code = true\nonly_changed = true\n");
+    repo.file("src/a.ts", "export const a = 1;\n");
+    repo.file("src/b.ts", "export const b = 2;\n");
+    repo.commit();
+    fs::remove_file(repo.0.join("src/a.ts")).unwrap();
+    std::os::unix::fs::symlink("b.ts", repo.0.join("src/a.ts")).unwrap();
+    repo.file("src/b.ts", "export const b = 2;\n// const bad = true;\n");
+    let output = repo.repokit(&["arch-lint"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("[arch:commented-code] src/b.ts:2:"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn overlapping_include_dirs_do_not_duplicate_functions() {
+    let repo = Repo::new("overlap-dup");
+    repo.file(".repokit.toml", "[project]\nname = 'duplicates'\n[codemap]\ninclude_dirs = ['src', 'src/sub']\n[arch_lint.duplicates]\nmin_lines = 2\nsimilarity = 0.85\n");
+    repo.file(
+        "src/sub/only.ts",
+        "export function only() {\n    return 'value';\n}\n",
+    );
+    let output = repo.repokit(&["arch-lint"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reverse_symlinks_apply_root_and_domain_agents_budgets_once_per_file() {
+    let repo = Repo::new("reverse-links");
+    repo.file(".repokit.toml", "[project]\nname = 'docs'\n[doc_lint]\ninclude = ['**/*.md']\nmax_agents_lines = 1\nmax_domain_agents_lines = 1\n");
+    for domain in ["", "src/"] {
+        repo.file(&format!("{domain}CLAUDE.md"), "one\ntwo\n");
+        std::os::unix::fs::symlink("CLAUDE.md", repo.0.join(format!("{domain}AGENTS.md"))).unwrap();
+    }
+    let output = repo.repokit(&["doc-lint"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    for name in [" AGENTS.md:", " src/AGENTS.md:"] {
+        assert!(stderr.contains(name), "{stderr}");
+    }
+    assert_eq!(stderr.matches("agents_bloat").count(), 2);
+}
+
+#[test]
+fn nested_impact_reads_the_nested_blob_and_scopes_size_critical_files() {
+    let repo = Repo::new("nested-impact");
+    repo.file("openapi.json", r#"{"paths":{"/wrong":{"get":{}}}}"#);
+    repo.file("nested/.repokit.toml", "[project]\nname = 'nested'\n[codemap]\ninclude_dirs = ['./src']\nopenapi = './openapi.json'\n[arch_lint.file_size]\nmax_lines = 20\n[arch_lint.file_size.allow_max]\n'external/allowed.ts' = 50\n");
+    repo.file(
+        "nested/openapi.json",
+        r#"{"paths":{"/correct":{"get":{}}}}"#,
+    );
+    let base = repo.commit();
+    repo.file("nested/openapi.json", r#"{"paths":{"/latest":{"get":{}}}}"#);
+    for path in [
+        "src/critical.ts",
+        "external/ignored.ts",
+        "external/allowed.ts",
+    ] {
+        repo.file(&format!("nested/{path}"), &"// line\n".repeat(17));
+    }
+    let output = repo.repokit(&[
+        "--config",
+        "nested/.repokit.toml",
+        "impact",
+        "--base",
+        &base,
+        "--brief",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("- GET /correct [BREAKING]"), "{stdout}");
+    assert!(!stdout.contains("/wrong"));
+    assert!(stdout.contains("src/critical.ts (17/20 lines)"));
+    assert!(stdout.contains("external/allowed.ts (17/50 lines)"));
+    assert!(!stdout.contains("external/ignored.ts (17/20 lines)"));
+}
+
+#[test]
+fn agy_hooks_return_json_for_linter_execution_errors() {
+    let repo = Repo::new("hook-errors");
+    repo.file(
+        ".repokit.toml",
+        r#"
+[project]
+name = "hook"
+[codemap]
+include_dirs = ["src"]
+[doc_lint]
+include = ["["]
+[arch_lint.comments]
+only_changed = true
+only_changed_base = "origin/absent"
+"#,
+    );
+    repo.commit();
+    repo.file("src/app.ts", "export const live = true;\n");
+    let output = repo.repokit(&["hook-stop", "--sync", "--format", "agy"]);
+    assert!(output.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["decision"], "continue");
+    let reason = payload["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("[doc-lint]") && reason.contains("origin/absent"),
+        "{reason}"
+    );
 }

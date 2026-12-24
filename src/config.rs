@@ -333,5 +333,18 @@ pub fn find_repo_root(explicit_config: Option<&Path>) -> Result<(PathBuf, PathBu
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let raw =
         fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    let mut config: Config =
+        toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let normalize = |path: &mut Option<String>| {
+        if let Some(path) = path {
+            *path = crate::gitdiff::repo_path(path).to_owned();
+        }
+    };
+    normalize(&mut config.codemap.openapi);
+    normalize(&mut config.codemap.env_file);
+    normalize(&mut config.codemap.migrations_dir);
+    if let Some(sql) = &mut config.arch_lint.sql_safety {
+        normalize(&mut sql.migrations_dir);
+    }
+    Ok(config)
 }

@@ -1,12 +1,14 @@
-use std::collections::BTreeSet;
 use std::path::Path;
 
 pub fn is_migration(path: &str, dir: &str) -> bool {
-    let path = Path::new(path);
-    path.starts_with(dir)
-        && path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+    let path = Path::new(crate::gitdiff::repo_path(path));
+    let dir = crate::gitdiff::repo_path(dir);
+    (dir == "." || path.starts_with(dir)) && is_sql(path)
+}
+
+pub fn is_sql(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
 }
 
 #[derive(Debug)]
@@ -23,7 +25,8 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
     let mut line = 1;
     let mut start_line = 1;
     let mut end_line = 1;
-    let mut escape_lines = BTreeSet::new();
+    let mut allowed = false;
+    let mut pending = None;
     let mut pos = 0;
     let bytes = src.as_bytes();
     while pos < bytes.len() {
@@ -33,20 +36,26 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
         if rest.starts_with("--") {
             let end = rest.find('\n').unwrap_or(rest.len());
             let comment = rest[2..end].trim();
-            if comment.eq_ignore_ascii_case("+goose Down") {
+            let start_of_line = src[..pos]
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+            if start_of_line && comment.eq_ignore_ascii_case("+goose Down") {
                 break;
             }
             if comment.strip_prefix("sql-ok").is_some_and(|tail| {
                 tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || c == ':')
             }) {
-                if !tokens.is_empty() && end_line == line {
-                    escape_lines.insert(start_line);
+                if !tokens.is_empty() {
+                    allowed = true;
                 } else if let Some(last) =
                     statements.last_mut().filter(|last| last.end_line == line)
                 {
                     last.allowed = true;
                 } else {
-                    escape_lines.insert(line);
+                    pending = Some(line);
                 }
             }
             pos += end;
@@ -73,8 +82,7 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
                         tokens: std::mem::take(&mut tokens),
                         line: start_line,
                         end_line: line,
-                        allowed: escape_lines.remove(&start_line)
-                            || escape_lines.remove(&start_line.saturating_sub(1)),
+                        allowed: std::mem::take(&mut allowed),
                     });
                 }
                 pos += 1;
@@ -86,12 +94,10 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
                 pos = quoted_end(bytes, pos, escape);
             }
             b'$' => {
-                let tag = rest[1..]
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count()
-                    + 1;
-                pos += if rest.as_bytes().get(tag) == Some(&b'$') {
+                let tag = rest[1..].bytes().take_while(|&b| is_word(b)).count() + 1;
+                pos += if rest.as_bytes().get(tag) == Some(&b'$')
+                    && (tag == 1 || !rest.as_bytes()[1].is_ascii_digit())
+                {
                     let marker = &rest[..=tag];
                     let body = &rest[marker.len()..];
                     marker.len()
@@ -112,6 +118,9 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
         }
         if tokens.is_empty() {
             start_line = token_line;
+            allowed = pending
+                .take()
+                .is_some_and(|previous| previous + 1 == token_line);
         }
         let raw = &src[start..pos];
         line += raw.bytes().filter(|&b| b == b'\n').count();
@@ -127,8 +136,7 @@ pub fn up_statements(src: &str) -> Vec<Statement> {
             tokens,
             line: start_line,
             end_line,
-            allowed: escape_lines.contains(&start_line)
-                || escape_lines.contains(&start_line.saturating_sub(1)),
+            allowed,
         });
     }
     statements
@@ -260,32 +268,61 @@ pub fn top_level<'a>(tokens: &'a [String], separator: &str) -> Vec<&'a [String]>
 }
 
 pub fn column_action<'a>(tokens: &'a [String], action: &str) -> Option<(String, &'a [String])> {
-    if !starts(tokens, &[action]) || starts(&tokens[1..], &["constraint"]) {
+    if !starts(tokens, &[action]) {
         return None;
     }
-    let tail = skip(&tokens[1..], &["column"]);
-    if tail.first().is_some_and(|token| {
-        matches!(
-            token.as_str(),
-            "check"
-                | "unique"
-                | "primary"
-                | "foreign"
-                | "exclude"
-                | "constraint"
-                | "table"
-                | "partition"
-                | "identity"
-                | "generated"
-                | "inherit"
-        )
-    }) {
+    let tail = &tokens[1..];
+    let column = starts(tail, &["column"]);
+    if !column
+        && [
+            &["constraint"][..],
+            &["check", "("],
+            &["unique", "("],
+            &["primary", "key"],
+            &["foreign", "key"],
+            &["exclude", "using"],
+            &["table"],
+            &["partition", "of"],
+        ]
+        .iter()
+        .any(|prefix| starts(tail, prefix))
+    {
         return None;
     }
     identifier(skip(
-        skip(tail, &["if", "not", "exists"]),
+        skip(skip(tail, &["column"]), &["if", "not", "exists"]),
         &["if", "exists"],
     ))
+}
+
+pub fn dropped_tables(tokens: &[String]) -> Vec<String> {
+    let Some((first, rest)) = table(tokens, "drop") else {
+        return Vec::new();
+    };
+    let mut names = vec![first];
+    for part in top_level(rest, ",").into_iter().skip(1) {
+        if let Some((name, _)) = identifier(part) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub fn renamed_table(name: &str, actions: &[String]) -> Option<String> {
+    if !starts(actions, &["rename", "to"]) {
+        return None;
+    }
+    let (target, _) = identifier(&actions[2..])?;
+    let mut quoted = false;
+    let mut schema_end = 0;
+    for (i, ch) in name.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '.' if !quoted => schema_end = i + 1,
+            _ => {}
+        }
+    }
+    Some(format!("{}{target}", &name[..schema_end]))
 }
 
 pub fn column_definition(tokens: &[String]) -> Option<(String, &[String])> {
@@ -301,14 +338,34 @@ pub fn column_definition(tokens: &[String]) -> Option<(String, &[String])> {
 }
 
 pub fn has_top_level(tokens: &[String], words: &[&str]) -> bool {
+    top_level_tokens(tokens).any(|(i, _)| starts(&tokens[i..], words))
+}
+
+pub fn has_column_default(tokens: &[String]) -> bool {
+    top_level_tokens(tokens).any(|(i, token)| {
+        token == "default"
+            && !(i >= 3
+                && tokens[i - 1] == "set"
+                && matches!(tokens[i - 2].as_str(), "update" | "delete")
+                && tokens[i - 3] == "on")
+    })
+}
+
+fn top_level_tokens(tokens: &[String]) -> impl Iterator<Item = (usize, &str)> {
     let mut depth = 0usize;
-    for (i, token) in tokens.iter().enumerate() {
-        match token.as_str() {
-            "(" | "[" => depth += 1,
-            ")" | "]" => depth = depth.saturating_sub(1),
-            _ if depth == 0 && starts(&tokens[i..], words) => return true,
-            _ => {}
-        }
-    }
-    false
+    tokens
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, token)| match token.as_str() {
+            "(" | "[" => {
+                depth += 1;
+                None
+            }
+            ")" | "]" => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            word if depth == 0 => Some((i, word)),
+            _ => None,
+        })
 }

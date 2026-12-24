@@ -345,17 +345,51 @@ pub fn extract_env_vars(root: &Path, env_file: &str) -> Result<Vec<String>, Stri
 
 pub fn env_var_names(raw: &str) -> Vec<String> {
     let mut vars = Vec::new();
+    let mut quote = None;
+    let mut continued = false;
     for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if let Some((k, _)) = t.split_once('=') {
-            let name = k.trim().strip_prefix("export ").unwrap_or(k.trim()).trim();
-            if !name.is_empty() {
-                vars.push(name.to_string());
+        let value = if quote.is_some() || continued {
+            line
+        } else {
+            let line = line.trim_start();
+            if line.starts_with('#') {
+                continue;
             }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key
+                .strip_prefix("export")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+                .map_or(key, str::trim_start)
+                .trim_end();
+            if key
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                vars.push(key.to_owned());
+            }
+            value.trim_start()
+        };
+        let mut escaped = false;
+        let mut previous_whitespace = true;
+        for ch in value.chars() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if quote == Some(ch) {
+                quote = None;
+            } else if quote.is_none() && matches!(ch, '\x22' | '\'') {
+                quote = Some(ch);
+            } else if quote.is_none() && ch == '#' && previous_whitespace {
+                break;
+            }
+            previous_whitespace = ch.is_whitespace();
         }
+        continued = escaped;
     }
     vars
 }

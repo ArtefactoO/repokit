@@ -1,4 +1,5 @@
 mod archlint;
+mod atomicfile;
 mod audit;
 mod codemap;
 mod commentlint;
@@ -17,6 +18,7 @@ mod hook;
 mod impact;
 mod indexer;
 mod init;
+mod openapidiff;
 mod ratchet;
 mod sql;
 mod sqlsafety;
@@ -92,7 +94,7 @@ enum Commands {
         ours: PathBuf,
         /// Git's temporary file for the incoming side (%B)
         theirs: PathBuf,
-        /// Write here instead of the current side
+        /// Regenerate from the current source tree into this file (standalone mode)
         output: Option<PathBuf>,
     },
     /// Run Stop-hook handler for Antigravity, Claude Code, or Codex
@@ -152,6 +154,16 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
 
+    if let Commands::MergeCodemap {
+        ours,
+        theirs,
+        output: None,
+        ..
+    } = &cli.command
+    {
+        return codemap::merge_driver(ours, theirs);
+    }
+
     let (root, cfg_path) = config::find_repo_root(cli.config.as_deref())?;
     let cfg = config::load_config(&cfg_path)?;
 
@@ -192,10 +204,10 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check),
         Commands::MergeCodemap {
             base: _,
-            ours,
+            ours: _,
             theirs: _,
             output,
-        } => codemap::merge_codemap(&root, &cfg, output.as_deref().unwrap_or(&ours)),
+        } => codemap::merge_codemap(&root, &cfg, &output.expect("driver mode handled above")),
         Commands::Audit => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;

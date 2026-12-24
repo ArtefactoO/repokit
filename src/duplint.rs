@@ -30,6 +30,7 @@ pub fn check_duplicates(
     }
     let allow_set = build_globset(&cfg.allow_files)?;
     let mut functions = Vec::new();
+    let mut seen = HashSet::new();
 
     for inc in &codemap_cfg.include_dirs {
         let base = root.join(inc);
@@ -58,6 +59,7 @@ pub fn check_duplicates(
                 .iter()
                 .any(|p| rel.contains(p.as_str()))
                 || allow_set.is_match(&rel)
+                || !seen.insert(rel.clone())
             {
                 continue;
             }
@@ -248,10 +250,18 @@ fn normalize_ast(ext: &str, body: Node<'_>, src: &str, literals: bool) -> Vec<St
                 "interpreted_string_literal"
                 | "raw_string_literal"
                 | "rune_literal"
-                | "string"
-                | "template_string"
                 | "string_literal"
-                | "char_literal" => Some("$STR"),
+                | "char_literal"
+                | "string_fragment"
+                | "string_content"
+                | "escape_sequence" => Some("$STR"),
+                "string" | "template_string" => {
+                    let mut cursor = n.walk();
+                    let interpolated = n.named_children(&mut cursor).any(|child| {
+                        matches!(child.kind(), "interpolation" | "template_substitution")
+                    });
+                    (!interpolated).then_some("$STR")
+                }
                 "int_literal" | "float_literal" | "imaginary_literal" | "number" | "integer"
                 | "float" | "integer_literal" => Some("$NUM"),
                 _ => None,
@@ -418,5 +428,48 @@ return [options.count, options.value, ...values];
         assert!(found[0].detail.contains("% similar to"));
         assert!(!found[0].detail.contains("different"));
         assert!(similar_functions(&functions, 1.0).is_empty());
+    }
+    #[test]
+    fn normalizes_interpolated_text_without_removing_expressions() {
+        for (ext, functions) in [
+            (
+                "ts",
+                [
+                    "function sample(x: number) { return `value=${x ** 2}`; }",
+                    "function sample(x: number) { return `changed=${x ** 3}`; }",
+                    "function sample(x: number) { return `value=${compute(x)}`; }",
+                    "function sample(x: number) { return 'fixed'; }",
+                ],
+            ),
+            (
+                "py",
+                [
+                    "def sample(x):\n    return f'value={x ** 2}'\n",
+                    "def sample(x):\n    return f'changed={x ** 3}'\n",
+                    "def sample(x):\n    return f'value={compute(x)}'\n",
+                    "def sample(x):\n    return 'fixed'\n",
+                ],
+            ),
+        ] {
+            let mut normalized = Vec::new();
+            for source in functions {
+                collect_file_functions(
+                    ext,
+                    &language_for_ext(ext).unwrap(),
+                    "test",
+                    source,
+                    &DuplicateLintConfig {
+                        min_lines: 1,
+                        normalize_literals: true,
+                        ..Default::default()
+                    },
+                    &mut normalized,
+                )
+                .unwrap();
+            }
+            assert_eq!(normalized[0].0, normalized[1].0);
+            assert_ne!(normalized[0].0, normalized[2].0);
+            assert_ne!(normalized[0].0, normalized[3].0);
+        }
     }
 }

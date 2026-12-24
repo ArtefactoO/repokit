@@ -7,10 +7,46 @@ use std::sync::LazyLock;
 static REFS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:docs/[a-zA-Z0-9_./-]+\.md\b|contracts/[a-zA-Z0-9_./-]+\.(?:ya?ml|json)\b|docs/(?P<doc>[0-9]{2,4})\b|ADR-(?P<adr>[0-9]{4})\b)").unwrap()
 });
+static URL_START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bhttps?://").unwrap());
+
+fn url_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    URL_START
+        .find_iter(text)
+        .map(|start| {
+            let mut parentheses = 0usize;
+            let mut brackets = 0usize;
+            let suffix = &text[start.end()..];
+            let length = suffix
+                .char_indices()
+                .find_map(|(i, ch)| {
+                    match ch {
+                        '(' => parentheses += 1,
+                        ')' if parentheses > 0 => parentheses -= 1,
+                        '[' => brackets += 1,
+                        ']' if brackets > 0 => brackets -= 1,
+                        ')' | ']' | '<' | '>' | '\x60' | '\x22' | '\'' => return Some(i),
+                        ch if ch.is_whitespace() => return Some(i),
+                        _ => {}
+                    }
+                    None
+                })
+                .unwrap_or(suffix.len());
+            start.start()..start.end() + length
+        })
+        .collect()
+}
+
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([0-9]+)-").unwrap());
 static GROUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^()]*\)").unwrap());
-static SECTION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*§\s*[0-9]+(?:\.[0-9]+)*").unwrap());
+static SECTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*§\s*[0-9]+(?:\.[0-9]+)*(?:(?:\s*[-–—]\s*§?\s*|\s*[,;]\s*§\s*)[0-9]+(?:\.[0-9]+)*)*",
+    )
+    .unwrap()
+});
+static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\[\]]+)\]\(([^()]+)\)").unwrap());
+static ORPHANED_PUNCTUATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:[,;]\s*){2,}|[,;]\s*([.!?])").unwrap());
 
 pub struct DocRefs<'a> {
     root: &'a Path,
@@ -35,8 +71,12 @@ impl<'a> DocRefs<'a> {
         text: &'s str,
         check_adrs: bool,
     ) -> impl Iterator<Item = (regex::Match<'s>, bool)> + 's {
+        let urls = url_ranges(text);
         REFS.captures_iter(text).filter_map(move |cap| {
             let found = cap.get(0)?;
+            if urls.iter().any(|url| url.contains(&found.start())) {
+                return None;
+            }
             if let Some(num) = cap.name("doc") {
                 if text[found.end()..].starts_with(['-', '/', '_']) {
                     return None;
@@ -55,8 +95,14 @@ impl<'a> DocRefs<'a> {
     }
 
     pub fn referenced_adrs<'s>(&'s self, text: &'s str) -> impl Iterator<Item = &'s String> {
-        REFS.captures_iter(text)
-            .filter_map(|cap| self.adrs.get(&cap.name("adr")?.as_str().parse().ok()?))
+        let urls = url_ranges(text);
+        REFS.captures_iter(text).filter_map(move |cap| {
+            let adr = cap.name("adr")?;
+            if urls.iter().any(|url| url.contains(&adr.start())) {
+                return None;
+            }
+            self.adrs.get(&adr.as_str().parse().ok()?)
+        })
     }
 
     pub fn summary_end(text: &str, limit: usize) -> usize {
@@ -64,32 +110,52 @@ impl<'a> DocRefs<'a> {
             .char_indices()
             .nth(limit)
             .map_or(text.len(), |(offset, _)| offset);
-        REFS.find_iter(text)
+        let end = REFS
+            .find_iter(text)
             .find(|reference| reference.start() < end && end < reference.end())
             .map_or(end, |reference| {
-                text[..reference.start()].trim_end_matches([' ', '`']).len()
-            })
+                text[..reference.start()]
+                    .trim_end_matches([' ', '\x60'])
+                    .len()
+            });
+        let mut parentheses = Vec::new();
+        let mut code = false;
+        for (i, ch) in text[..end].char_indices() {
+            match ch {
+                '\x60' => code = !code,
+                '(' if !code => parentheses.push(i),
+                ')' if !code => {
+                    parentheses.pop();
+                }
+                _ => {}
+            }
+        }
+        let end = parentheses.first().copied().unwrap_or(end);
+        text[..end].trim_end_matches([' ', ',', ';']).len()
     }
 
     pub fn strip_missing(&self, text: &str) -> String {
-        let groups = GROUP.replace_all(text, |cap: &regex::Captures<'_>| {
+        let links = LINK.replace_all(text, |cap: &regex::Captures<'_>| {
+            if self
+                .missing(&cap[2], true)
+                .any(|(reference, _)| reference.start() == 0)
+            {
+                cap[1].to_owned()
+            } else {
+                cap[0].to_owned()
+            }
+        });
+        let groups = GROUP.replace_all(&links, |cap: &regex::Captures<'_>| {
             let group = &cap[0][1..cap[0].len() - 1];
-            if self.missing(group, true).next().is_none() {
+            let cleaned = self.strip_refs(group);
+            if cleaned == group {
                 return cap[0].to_owned();
             }
-            let remaining: Vec<_> = group
-                .split_inclusive([',', ';'])
-                .filter_map(|part| {
-                    let cleaned = self.strip_refs(part);
-                    (!cleaned.trim_matches([',', ';', ' ', '\t']).is_empty()).then_some(cleaned)
-                })
-                .collect();
-            let remaining = remaining.concat();
-            let remaining = remaining.trim().trim_end_matches([',', ';']).trim_end();
-            if remaining.is_empty() {
+            let cleaned = clean_separators(&cleaned);
+            if cleaned.is_empty() {
                 String::new()
             } else {
-                format!("({remaining})")
+                format!("({cleaned})")
             }
         });
         let result = self.strip_refs(&groups);
@@ -97,34 +163,50 @@ impl<'a> DocRefs<'a> {
             return result;
         }
         let result = result.split_whitespace().collect::<Vec<_>>().join(" ");
-        result
-            .trim_matches([',', ';', ' '])
-            .replace(" .", ".")
-            .replace(" ,", ",")
+        clean_separators(&result)
     }
 
     fn strip_refs(&self, text: &str) -> String {
         let mut result = String::new();
         let mut end = 0;
         for (reference, _) in self.missing(text, true) {
-            let before = &text[end..reference.start()];
-            let suffix = SECTION
-                .find(&text[reference.end()..])
-                .map_or(0, |m| m.end());
-            end = reference.end() + suffix;
-            if let Some(before) = before
-                .strip_suffix('\x60')
-                .filter(|_| text[end..].starts_with('\x60'))
-            {
-                result.push_str(before);
-                end += 1;
-            } else {
-                result.push_str(before);
+            let mut start = reference.start();
+            let after_ref = reference.end();
+            let section_after = |pos| {
+                SECTION
+                    .find(&text[pos..])
+                    .map_or(pos, |section| pos + section.end())
+            };
+            let mut after = section_after(after_ref);
+            if start > end && text[..start].ends_with('\x60') {
+                if text[after..].starts_with('\x60') {
+                    start -= 1;
+                    after += 1;
+                } else if text[after_ref..].starts_with('\x60') {
+                    start -= 1;
+                    after = section_after(after_ref + 1);
+                }
             }
+            result.push_str(&text[end..start]);
+            end = after;
         }
         result.push_str(&text[end..]);
         result
     }
+}
+
+fn clean_separators(text: &str) -> String {
+    let text = text.trim_matches([',', ';', ' ', '\t']);
+    let stripped = ORPHANED_PUNCTUATION.replace_all(text, |caps: &regex::Captures<'_>| {
+        caps.get(1).map_or_else(
+            || format!("{} ", caps[0].chars().next().unwrap()),
+            |punctuation| punctuation.as_str().to_owned(),
+        )
+    });
+    stripped
+        .replace(" .", ".")
+        .replace(" ,", ",")
+        .replace(" ;", ";")
 }
 
 fn numbered_files<'a>(root: &Path, dir: &'a str) -> impl Iterator<Item = (String, String)> + 'a {
@@ -169,5 +251,42 @@ mod tests {
             .collect();
         assert_eq!(missing, ["docs/17", "docs/19-dead.md"]);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn absolute_urls_are_preserved_while_local_references_are_removed() {
+        let root = std::env::temp_dir().join(format!("repokit-url-test-{}", std::process::id()));
+        let config = CodemapConfig::default();
+        let refs = DocRefs::new(&root, &config);
+        let sample = "See https://example.test/a_(b)/docs/05 and http://[::1]/docs/dead.md (docs/05 §12–§13, ADR-0003).";
+        let missing: Vec<_> = refs
+            .missing(sample, true)
+            .map(|(r, _)| r.as_str())
+            .collect();
+        assert_eq!(missing, ["docs/05", "ADR-0003"]);
+        assert_eq!(
+            refs.strip_missing(sample),
+            "See https://example.test/a_(b)/docs/05 and http://[::1]/docs/dead.md."
+        );
+    }
+
+    #[test]
+    fn removes_section_ranges_and_link_markup_and_truncates_closed_groups() {
+        let config = CodemapConfig::default();
+        let root =
+            std::env::temp_dir().join(format!("repokit-summary-test-{}", std::process::id()));
+        let refs = DocRefs::new(&root, &config);
+        assert_eq!(
+            refs.strip_missing(
+                "Package (docs/05 §4–§6, docs/06 §7, §12; ADR-0003). See [the guide](docs/08.md)."
+            ),
+            "Package. See the guide."
+        );
+        assert_eq!(
+            refs.strip_missing("Package (AGT-005; `docs/05 §6–§8`, ADR-0002)."),
+            "Package (AGT-005)."
+        );
+        let text = "Package telemetry (AGT-005; longer note starts here).";
+        let end = DocRefs::summary_end(text, 32);
+        assert_eq!(&text[..end], "Package telemetry");
     }
 }

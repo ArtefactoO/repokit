@@ -1,10 +1,11 @@
 use crate::archlint::build_globset;
 use crate::config::{ArchLintConfig, CodemapConfig};
-use crate::indexer::RepoIndex;
+use crate::indexer::{language_for_ext, RepoIndex};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use tree_sitter::Parser;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,7 @@ pub struct DepGraph {
     pub file_imports: Vec<FileImport>,
     pub module_deps: BTreeMap<String, BTreeSet<String>>,
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) incomplete_ts_modules: BTreeSet<String>,
 }
 
 impl DepGraph {
@@ -76,7 +78,8 @@ impl DepGraph {
                             && to.is_match(&imp.target_module)
                     })
                     .peekable();
-                let permitted = matching.peek().is_some()
+                let permitted = !self.incomplete_ts_modules.contains(&imp.from_module)
+                    && matching.peek().is_some()
                     && matching.all(|(_, _, allow)| allow.is_match(&imp.file));
                 covered
                     .entry((imp.from_module.as_str(), imp.target_module.as_str()))
@@ -187,10 +190,6 @@ pub fn build_dep_graph(
     let known_modules: BTreeSet<String> = index.modules.keys().cloned().collect();
 
     let go_imp_re = Regex::new(r#""([^"]+)""#).map_err(|e| e.to_string())?;
-    let ts_imp_re = Regex::new(
-        r#"(?:(?:import|export)\s+(?:[^'"]*\s+from\s+)?|import\s*\(\s*)['"]([^'"]+)['"]"#,
-    )
-    .map_err(|e| e.to_string())?;
     let py_from_re =
         Regex::new(r"^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b").map_err(|e| e.to_string())?;
     let rs_use_re =
@@ -231,19 +230,27 @@ pub fn build_dep_graph(
             if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
-                continue;
-            };
             let from_mod = rel_path
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
+            let Ok(src) = fs::read_to_string(path) else {
+                if matches!(ext, "ts" | "tsx" | "mts") {
+                    graph.incomplete_ts_modules.insert(from_mod);
+                }
+                continue;
+            };
 
             let targets: Vec<(usize, String)> = match ext {
                 "go" => extract_go_imports(&src, go_module.as_deref(), &go_imp_re),
                 "ts" | "tsx" | "mts" => {
-                    extract_ts_imports(root, path, &src, &ts_imp_re, &known_modules)
+                    let (targets, incomplete) =
+                        extract_ts_imports(root, path, &src, ext, &known_modules)?;
+                    if incomplete {
+                        graph.incomplete_ts_modules.insert(from_mod.clone());
+                    }
+                    targets
                 }
                 "py" => extract_py_imports(&src, &py_from_re, &known_modules),
                 "rs" => extract_rs_imports(&from_mod, &src, &rs_use_re, &known_modules),
@@ -329,45 +336,87 @@ fn extract_ts_imports(
     root: &Path,
     file_path: &Path,
     src: &str,
-    ts_re: &Regex,
+    ext: &str,
     known_modules: &BTreeSet<String>,
-) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
+) -> Result<(Vec<(usize, String)>, bool), String> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language_for_ext(ext).expect("TypeScript extension"))
+        .map_err(|e| e.to_string())?;
+    let tree = parser
+        .parse(src, None)
+        .ok_or("TypeScript import parsing failed")?;
+    let mut pending = vec![tree.root_node()];
     let parent = file_path.parent().unwrap_or(root);
-    for (idx, line) in src.lines().enumerate() {
-        for cap in ts_re.captures_iter(line) {
-            let spec = &cap[1];
-            if !spec.starts_with('.') {
-                continue;
-            }
-            if spec.ends_with(".css")
-                || spec.ends_with(".scss")
-                || spec.ends_with(".sass")
-                || spec.ends_with(".less")
-                || spec.ends_with(".svg")
-                || spec.ends_with(".png")
-                || spec.ends_with(".jpg")
-                || spec.ends_with(".webp")
-                || spec.ends_with(".woff2")
+    let mut out = Vec::new();
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+        let source = match node.kind() {
+            "import_statement" | "export_statement" => node.child_by_field_name("source"),
+            "call_expression"
+                if node
+                    .child_by_field_name("function")
+                    .is_some_and(|fun| fun.kind() == "import") =>
             {
-                continue;
+                node.child_by_field_name("arguments").and_then(|args| {
+                    let mut cursor = args.walk();
+                    let source = args
+                        .named_children(&mut cursor)
+                        .find(|arg| arg.kind() != "comment");
+                    source
+                })
             }
-            let joined = normalize_path(&parent.join(spec));
-            let Ok(rel) = joined.strip_prefix(root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known_modules.contains(&rel_str) {
-                out.push((idx + 1, rel_str));
-            } else if let Some(dir) = Path::new(&rel_str).parent() {
-                let d = dir.to_string_lossy().replace('\\', "/");
-                if known_modules.contains(&d) {
-                    out.push((idx + 1, d));
-                }
+            _ => None,
+        };
+        let Some(source) = source.filter(|source| match source.kind() {
+            "string" => true,
+            "template_string" => {
+                let mut cursor = source.walk();
+                let literal = source
+                    .named_children(&mut cursor)
+                    .all(|node| node.kind() != "template_substitution");
+                literal
+            }
+            _ => false,
+        }) else {
+            continue;
+        };
+        let text = &src[source.byte_range()];
+        let Some(spec) = text.get(1..text.len().saturating_sub(1)) else {
+            continue;
+        };
+        if !spec.starts_with('.') {
+            continue;
+        }
+        if spec.ends_with(".css")
+            || spec.ends_with(".scss")
+            || spec.ends_with(".sass")
+            || spec.ends_with(".less")
+            || spec.ends_with(".svg")
+            || spec.ends_with(".png")
+            || spec.ends_with(".jpg")
+            || spec.ends_with(".webp")
+            || spec.ends_with(".woff2")
+        {
+            continue;
+        }
+        let joined = normalize_path(&parent.join(spec));
+        let Ok(rel) = joined.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if known_modules.contains(&rel_str) {
+            out.push((node.start_position().row + 1, rel_str));
+        } else if let Some(dir) = Path::new(&rel_str).parent() {
+            let d = dir.to_string_lossy().replace('\\', "/");
+            if known_modules.contains(&d) {
+                out.push((node.start_position().row + 1, d));
             }
         }
     }
-    out
+    Ok((out, tree.root_node().has_error()))
 }
 
 fn extract_py_imports(

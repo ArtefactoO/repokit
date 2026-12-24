@@ -15,7 +15,8 @@ pub fn run_impact(
     base_ref: Option<&str>,
     brief: bool,
 ) -> Result<(), String> {
-    let changed_files = Changes::collect(root, base_ref)?.files;
+    let changes = Changes::collect(root, base_ref)?;
+    let changed_files = changes.files;
     if changed_files.is_empty() {
         if brief {
             println!("# Impact brief\n\nNo changed files detected.");
@@ -83,7 +84,12 @@ pub fn run_impact(
         }
     }
 
-    let contracts = crate::contractdiff::collect(root, &cfg.codemap, &changed_files, base_ref)?;
+    let contracts = crate::contractdiff::collect(
+        root,
+        &cfg.codemap,
+        &changed_files,
+        changes.baseline.as_deref(),
+    )?;
     if brief {
         for file in changed_files.iter().chain(downstream.iter()) {
             let mut dir = Path::new(file).parent();
@@ -111,18 +117,10 @@ pub fn run_impact(
         if let Some(size) = &cfg.arch_lint.file_size {
             for file in &changed_files {
                 let allowed = size.allow_max.get(file);
-                let limit = allowed.copied().unwrap_or(size.max_lines);
-                if limit == 0
-                    || (allowed.is_none() && !is_source(file))
-                    || cfg
-                        .codemap
-                        .exclude_patterns
-                        .iter()
-                        .chain(size.exclude_patterns.iter())
-                        .any(|pattern| file.contains(pattern))
-                {
+                let Some(limit) = crate::archlint::file_size_budget(file, &cfg.codemap, size, true)
+                else {
                     continue;
-                }
+                };
                 if let Ok(src) = std::fs::read_to_string(root.join(file)) {
                     let lines = src.lines().count();
                     if allowed.is_some() || lines as f64 >= limit as f64 * 0.85 {
