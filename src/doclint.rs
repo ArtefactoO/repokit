@@ -15,7 +15,11 @@ pub struct LintIssue {
 
 const LINE_REF_ESCAPE: &str = "<!-- ref-line-ok -->";
 
-pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
+pub fn collect_doc_lint_issues(
+    root: &Path,
+    cfg: &Config,
+    index: &RepoIndex,
+) -> Result<(usize, Vec<LintIssue>), String> {
     let files = collect_doc_files(root, &cfg.doc_lint.include)?;
     let line_ref_re = Regex::new(
         r"[\w./-]+\.(?:go|rs|py|tsx|ts|jsx|js|sql|json|yaml|yml|toml|sh|md):(?:\d+)(?:-\d+)?",
@@ -178,10 +182,14 @@ pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), 
         }
     }
 
+    Ok((files.len(), issues))
+}
+
+pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
+    let (file_count, issues) = collect_doc_lint_issues(root, cfg, index)?;
     if issues.is_empty() {
         println!(
-            "doc-lint: {} doc(s) ok (symbols indexed: {}) ✓",
-            files.len(),
+            "doc-lint: {file_count} doc(s) ok (symbols indexed: {}) ✓",
             index.symbol_names.len()
         );
         return Ok(());

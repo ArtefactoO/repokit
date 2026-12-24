@@ -109,6 +109,9 @@ pub fn run_audit(
     );
 
     // 3. Agent Stop hooks & CI integration
+    let has_agy_hook = fs::read_to_string(root.join(".agents/hooks.json"))
+        .map(|s| s.contains("repokit"))
+        .unwrap_or(false);
     let has_claude_hook = fs::read_to_string(root.join(".claude/settings.json"))
         .map(|s| s.contains("repokit"))
         .unwrap_or(false);
@@ -116,9 +119,9 @@ pub fn run_audit(
         .map(|s| s.contains("repokit"))
         .unwrap_or(false);
     check(
-        has_claude_hook || has_codex_hook,
-        "Agent Stop hook wired (.claude/settings.json or .codex/hooks.json)",
-        "add a Stop hook running `./scripts/repokit check` when working tree is dirty",
+        has_agy_hook || has_claude_hook || has_codex_hook,
+        "Agent Stop hook wired (.agents/hooks.json, .claude/settings.json, or .codex/hooks.json)",
+        "add Stop hooks running `repokit hook-stop` (or run `repokit init`)",
     );
 
     let has_ci_repokit = ci_mentions_repokit(root);

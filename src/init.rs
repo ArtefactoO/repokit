@@ -170,13 +170,22 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         }
     }
 
-    // 4. Create agent Stop hooks if missing
+    // 4. Create agent Stop hooks if missing (Antigravity, Claude Code, Codex)
+    let agy_hooks = root.join(".agents/hooks.json");
+    if !agy_hooks.exists() {
+        let _ = fs::create_dir_all(root.join(".agents"));
+        let _ = fs::write(
+            &agy_hooks,
+            "{\n  \"repokit\": {\n    \"Stop\": [\n      {\n        \"type\": \"command\",\n        \"command\": \"../scripts/repokit hook-stop --format agy --sync\",\n        \"timeout\": 15\n      }\n    ]\n  }\n}\n",
+        );
+        println!("init: created .agents/hooks.json");
+    }
     let claude_settings = root.join(".claude/settings.json");
     if !claude_settings.exists() {
         let _ = fs::create_dir_all(root.join(".claude"));
         let _ = fs::write(
             &claude_settings,
-            "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"sh -c 'if [ -x ./scripts/repokit ] && [ -n \\\"$(git status --porcelain 2>/dev/null)\\\" ]; then ./scripts/repokit check; fi'\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+            "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"./scripts/repokit hook-stop --format claude --sync\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
         );
         println!("init: created .claude/settings.json");
     }
@@ -185,7 +194,7 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         let _ = fs::create_dir_all(root.join(".codex"));
         let _ = fs::write(
             &codex_hooks,
-            "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"sh -c 'if [ -x ./scripts/repokit ] && [ -n \\\"$(git status --porcelain 2>/dev/null)\\\" ]; then ./scripts/repokit check; fi'\",\n            \"timeout\": 15,\n            \"statusMessage\": \"Checking CODEMAP, docs, and architecture rules\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
+            "{\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"./scripts/repokit hook-stop --format codex --sync\",\n            \"timeout\": 15,\n            \"statusMessage\": \"Checking CODEMAP, docs, and architecture rules\"\n          }\n        ]\n      }\n    ]\n  }\n}\n",
         );
         println!("init: created .codex/hooks.json");
     }

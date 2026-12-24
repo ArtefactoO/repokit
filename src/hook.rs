@@ -1,0 +1,209 @@
+use crate::archlint::collect_arch_violations;
+use crate::codemap::render_codemap;
+use crate::config::Config;
+use crate::deps::DepGraph;
+use crate::doclint::collect_doc_lint_issues;
+use crate::indexer::RepoIndex;
+use serde::Deserialize;
+use serde_json::json;
+use std::fs;
+use std::io::{self, IsTerminal, Read};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookFormat {
+    Agy,
+    Claude,
+    Codex,
+}
+
+impl HookFormat {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_lowercase().as_str() {
+            "agy" | "antigravity" => Ok(Self::Agy),
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            other => Err(format!(
+                "unsupported hook format `{other}` (expected: agy, claude, codex)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StopHookInput {
+    #[serde(default)]
+    termination_reason: Option<String>,
+    #[serde(default)]
+    continuation_active: bool,
+    #[serde(default, alias = "stop_hook_active")]
+    stop_hook_active: bool,
+}
+
+pub fn run_hook_stop(
+    root: &Path,
+    cfg: &Config,
+    index: &RepoIndex,
+    deps: &DepGraph,
+    format: HookFormat,
+    sync_codemap: bool,
+) -> Result<bool, String> {
+    let input = read_stdin_payload();
+
+    if should_skip_for_input(&input, format) || !has_dirty_working_tree(root) {
+        if format == HookFormat::Agy {
+            println!("{{}}");
+        }
+        return Ok(true);
+    }
+
+    let mut details = Vec::new();
+
+    // Codemap sync or check (quiet: never pollute stdout for Antigravity JSON protocol)
+    let rendered = render_codemap(root, cfg, index, deps)?;
+    let out_rel = &cfg.codemap.output;
+    let out_path = root.join(out_rel);
+    let existing = fs::read_to_string(&out_path).unwrap_or_default();
+    if existing != rendered {
+        if sync_codemap {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            fs::write(&out_path, &rendered)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        } else {
+            details.push(format!(
+                "[codemap] {out_rel} is out of date (run `./scripts/repokit sync`)"
+            ));
+        }
+    }
+
+    let (_, doc_issues) = collect_doc_lint_issues(root, cfg, index)?;
+    for iss in doc_issues {
+        details.push(format!("[doc:{}] {}: {}", iss.code, iss.file, iss.message));
+    }
+
+    let arch_violations = collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps)?;
+    for v in arch_violations {
+        details.push(format!(
+            "[arch:{}] {}:{}: {}",
+            v.rule, v.file, v.line, v.detail
+        ));
+    }
+
+    match format {
+        HookFormat::Agy => {
+            if details.is_empty() {
+                println!("{{}}");
+            } else {
+                let capped: Vec<&str> = details.iter().take(12).map(|s| s.as_str()).collect();
+                let mut reason = format!(
+                    "repokit found {} issue(s) — fix before finishing:\n- {}",
+                    details.len(),
+                    capped.join("\n- ")
+                );
+                if details.len() > 12 {
+                    reason.push_str(&format!(
+                        "\n... and {} more (run `./scripts/repokit check`)",
+                        details.len() - 12
+                    ));
+                }
+                let out = json!({
+                    "decision": "continue",
+                    "reason": reason,
+                });
+                println!("{out}");
+            }
+            // Antigravity expects exit 0 + valid JSON on stdout even when continuing
+            Ok(true)
+        }
+        HookFormat::Claude | HookFormat::Codex => {
+            if details.is_empty() {
+                Ok(true)
+            } else {
+                for line in details.iter().take(15) {
+                    eprintln!("  {line}");
+                }
+                if details.len() > 15 {
+                    eprintln!("  ... and {} more", details.len() - 15);
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+fn read_stdin_payload() -> StopHookInput {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        return StopHookInput::default();
+    }
+    let mut buf = String::new();
+    if stdin.lock().read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+        return StopHookInput::default();
+    }
+    serde_json::from_str(&buf).unwrap_or_default()
+}
+
+fn should_skip_for_input(input: &StopHookInput, format: HookFormat) -> bool {
+    match format {
+        HookFormat::Agy => {
+            if input.continuation_active {
+                return true;
+            }
+            if let Some(reason) = &input.termination_reason {
+                if !reason.is_empty() && reason != "NO_TOOL_CALL" {
+                    return true;
+                }
+            }
+            false
+        }
+        HookFormat::Claude | HookFormat::Codex => input.stop_hook_active,
+    }
+}
+
+fn has_dirty_working_tree(root: &Path) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(root)
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_agy_when_continuation_active_or_canceled() {
+        let cont: StopHookInput = serde_json::from_str(
+            r#"{"terminationReason":"NO_TOOL_CALL","continuationActive":true}"#,
+        )
+        .unwrap();
+        assert!(should_skip_for_input(&cont, HookFormat::Agy));
+
+        let canceled: StopHookInput = serde_json::from_str(
+            r#"{"terminationReason":"USER_CANCELED","continuationActive":false}"#,
+        )
+        .unwrap();
+        assert!(should_skip_for_input(&canceled, HookFormat::Agy));
+
+        let normal: StopHookInput = serde_json::from_str(
+            r#"{"terminationReason":"NO_TOOL_CALL","continuationActive":false}"#,
+        )
+        .unwrap();
+        assert!(!should_skip_for_input(&normal, HookFormat::Agy));
+    }
+
+    #[test]
+    fn skips_claude_when_stop_hook_active() {
+        let active: StopHookInput = serde_json::from_str(r#"{"stop_hook_active":true}"#).unwrap();
+        assert!(should_skip_for_input(&active, HookFormat::Claude));
+    }
+}

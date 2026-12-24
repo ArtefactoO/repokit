@@ -15,12 +15,12 @@ pub struct ArchViolation {
     pub reason: String,
 }
 
-pub fn run_arch_lint(
+pub fn collect_arch_violations(
     root: &Path,
     cfg: &ArchLintConfig,
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
-) -> Result<(), String> {
+) -> Result<Vec<ArchViolation>, String> {
     if cfg.rules.is_empty()
         && cfg.file_size.is_none()
         && cfg.comments.is_none()
@@ -28,8 +28,7 @@ pub fn run_arch_lint(
         && cfg.env_sync.is_none()
         && cfg.duplicates.is_none()
     {
-        println!("arch-lint: no rules configured ✓");
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut violations = Vec::new();
@@ -213,6 +212,27 @@ pub fn run_arch_lint(
         violations.extend(crate::duplint::check_duplicates(root, d_cfg, codemap_cfg)?);
     }
 
+    Ok(violations)
+}
+
+pub fn run_arch_lint(
+    root: &Path,
+    cfg: &ArchLintConfig,
+    codemap_cfg: &CodemapConfig,
+    deps: &DepGraph,
+) -> Result<(), String> {
+    if cfg.rules.is_empty()
+        && cfg.file_size.is_none()
+        && cfg.comments.is_none()
+        && !cfg.forbid_cycles
+        && cfg.env_sync.is_none()
+        && cfg.duplicates.is_none()
+    {
+        println!("arch-lint: no rules configured ✓");
+        return Ok(());
+    }
+
+    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps)?;
     if violations.is_empty() {
         let mut extras = Vec::new();
         if let Some(f) = &cfg.file_size {

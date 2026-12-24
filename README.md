@@ -78,12 +78,13 @@ repokit:
     - ./scripts/repokit check
 ```
 
-## Интеграция с агентами (Claude Code и Codex)
+## Интеграция с агентами (Antigravity, Claude Code и Codex)
 
-Команда `repokit init` автоматически создает Stop-хуки, которые проверяют `repokit check` за ~0.1с, если в рабочем дереве есть изменения:
+Команда `repokit init` автоматически создает Stop-хуки, которые при наличии изменений в рабочем дереве обновляют `docs/CODEMAP.md` и проверяют `doc-lint` + `arch-lint` за ~0.15с:
 
-- `.claude/settings.json` (для Claude Code)
-- `.codex/hooks.json` (для Codex)
+- `.agents/hooks.json` (Antigravity: `../scripts/repokit hook-stop --format agy --sync`, возвращает строгий JSON `{}` или `{"decision":"continue","reason":"..."}`)
+- `.claude/settings.json` (Claude Code: `./scripts/repokit hook-stop --format claude --sync`)
+- `.codex/hooks.json` (Codex: `./scripts/repokit hook-stop --format codex --sync`)
 
 В корневой `AGENTS.md` достаточно добавить две короткие строки:
 

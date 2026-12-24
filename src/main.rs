@@ -10,6 +10,7 @@ mod duplint;
 mod envsync;
 mod extractors;
 mod frontend;
+mod hook;
 mod impact;
 mod indexer;
 mod init;
@@ -58,6 +59,15 @@ enum Commands {
     Check,
     /// Regenerate CODEMAP.md and immediately run doc-lint + arch-lint
     Sync,
+    /// Run Stop-hook handler for Antigravity, Claude Code, or Codex
+    HookStop {
+        /// Hook protocol format: agy, claude, or codex
+        #[arg(long, default_value = "agy")]
+        format: String,
+        /// Auto-regenerate CODEMAP.md instead of failing on stale map
+        #[arg(long)]
+        sync: bool,
+    },
     /// Non-blocking checklist of missing repo hygiene, AGENTS.md coverage, hooks, and CI
     Audit,
     /// Show changed modules, downstream blast radius, frontend consumers, and docs to review
@@ -214,5 +224,15 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Doctor => doctor::run_doctor(&cfg.doctor),
+        Commands::HookStop { format, sync } => {
+            let fmt = hook::HookFormat::parse(&format)?;
+            let index = indexer::build_index(&root, &cfg.codemap)?;
+            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            let ok = hook::run_hook_stop(&root, &cfg, &index, &dep_graph, fmt, sync)?;
+            if !ok {
+                return Err("hook-stop failed".to_string());
+            }
+            Ok(())
+        }
     }
 }
