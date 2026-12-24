@@ -86,6 +86,14 @@ const HARD_SKIP_DIRS: &[&str] = &[
 ];
 
 pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
+    build(root, cfg, false)
+}
+
+pub fn build_merge_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
+    build(root, cfg, true)
+}
+
+fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<RepoIndex, String> {
     let mut index = RepoIndex::default();
 
     for inc in &cfg.include_dirs {
@@ -123,13 +131,17 @@ pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String
                 continue;
             };
 
+            if check_conflicts && has_conflict_block(&src) {
+                return Err(format!("unresolved merge conflict in {rel}"));
+            }
+
             let dir = Path::new(&rel)
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
 
-            let (doc_comment, file_symbols) = parse_file(lang, &rel, &src)?;
+            let (doc_comment, file_symbols) = parse_file(lang, &rel, &src, check_conflicts)?;
 
             let module = index
                 .modules
@@ -193,8 +205,62 @@ impl Lang {
     }
 }
 
+fn has_conflict_block(src: &str) -> bool {
+    let mut start = None;
+    let mut separated = false;
+    for line in src.lines() {
+        let Some(marker) = line.as_bytes().first().copied() else {
+            continue;
+        };
+        if !matches!(marker, b'<' | b'=' | b'>') {
+            continue;
+        }
+        let width = line.bytes().take_while(|&b| b == marker).count();
+        if width < 7 || !line[width..].starts_with(' ') && !line[width..].is_empty() {
+            continue;
+        }
+        match marker {
+            b'<' => {
+                start = Some(width);
+                separated = false;
+            }
+            b'=' if start == Some(width) && line[width..].is_empty() => separated = true,
+            b'>' if start == Some(width) && separated => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn bare_merge_separator(src: &str, root: Node<'_>) -> bool {
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if marker.len() >= 7 && marker.bytes().all(|b| b == b'=') {
+            let mut node = root.descendant_for_byte_range(offset, offset + marker.len());
+            let mut literal = false;
+            while let Some(current) = node {
+                if current.kind().contains("string") || current.kind().contains("comment") {
+                    literal = true;
+                    break;
+                }
+                node = current.parent();
+            }
+            if !literal {
+                return true;
+            }
+        }
+        offset += line.len();
+    }
+    false
+}
+
 fn detect_lang(path: &Path) -> Option<Lang> {
-    match path.extension()?.to_str()? {
+    lang_for_ext(path.extension()?.to_str()?)
+}
+
+fn lang_for_ext(ext: &str) -> Option<Lang> {
+    match ext {
         "go" => Some(Lang::Go),
         "ts" | "mts" => Some(Lang::TypeScript),
         "tsx" => Some(Lang::Tsx),
@@ -213,23 +279,38 @@ fn is_excluded(rel: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn parse_file(lang: Lang, rel: &str, src: &str) -> Result<(Option<String>, Vec<Symbol>), String> {
-    let mut parser = Parser::new();
-    let ts_lang = match lang {
+pub fn language_for_ext(ext: &str) -> Option<tree_sitter::Language> {
+    lang_for_ext(ext).map(language)
+}
+
+fn language(lang: Lang) -> tree_sitter::Language {
+    match lang {
         Lang::Go => tree_sitter_go::LANGUAGE.into(),
         Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         Lang::Python => tree_sitter_python::LANGUAGE.into(),
         Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-    };
+    }
+}
+
+fn parse_file(
+    lang: Lang,
+    rel: &str,
+    src: &str,
+    check_conflicts: bool,
+) -> Result<(Option<String>, Vec<Symbol>), String> {
+    let mut parser = Parser::new();
     parser
-        .set_language(&ts_lang)
+        .set_language(&language(lang))
         .map_err(|e| format!("tree-sitter language init failed for {rel}: {e}"))?;
 
     let Some(tree) = parser.parse(src, None) else {
         return Ok((None, Vec::new()));
     };
     let root = tree.root_node();
+    if check_conflicts && root.has_error() && bare_merge_separator(src, root) {
+        return Err(format!("unresolved merge conflict in {rel}"));
+    }
 
     let result = match lang {
         Lang::Go => extract_go(root, rel, src),
@@ -270,13 +351,7 @@ fn first_sentence(raw: &str) -> Option<String> {
         Some(pos) if (12..=130).contains(&pos) => cleaned[..=pos].to_string(),
         _ => cleaned,
     };
-    let truncated = if sentence.chars().count() > 130 {
-        let s: String = sentence.chars().take(127).collect();
-        format!("{s}...")
-    } else {
-        sentence
-    };
-    Some(truncated)
+    Some(sentence)
 }
 
 fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symbol>) {
@@ -630,6 +705,7 @@ mod tests {
             Lang::Go,
             "a.go",
             "// Package a does things.\npackage a\ntype Store interface{}\ntype Server struct{}\nfunc New() {}\nfunc (s *Server) Handle() {}\nfunc helper() {}\n",
+            false,
         )
         .unwrap();
         let go_names: Vec<_> = go_syms
@@ -646,6 +722,7 @@ mod tests {
             Lang::Tsx,
             "App.tsx",
             "export interface Props { id: string }\nexport default function App() { return <div/> }\nexport const helper = () => 1;\nfunction priv() {}\n",
+            false,
         )
         .unwrap();
         let ts_names: Vec<_> = ts_syms
@@ -661,6 +738,7 @@ mod tests {
             Lang::Python,
             "svc.py",
             "\"\"\"Catalog service.\"\"\"\nclass Catalog:\n    pass\n@dec\ndef load_items():\n    pass\ndef _internal():\n    pass\n",
+            false,
         )
         .unwrap();
         assert_eq!(py_doc.as_deref(), Some("Catalog service."));
@@ -676,6 +754,7 @@ mod tests {
             Lang::Rust,
             "lib.rs",
             "//! Core engine.\npub trait Engine {}\npub struct Kernel;\npub fn boot() {}\nfn secret() {}\n",
+            false,
         )
         .unwrap();
         assert_eq!(rs_doc.as_deref(), Some("Core engine."));

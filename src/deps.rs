@@ -1,9 +1,11 @@
-use crate::config::CodemapConfig;
-use crate::indexer::RepoIndex;
+use crate::archlint::build_globset;
+use crate::config::{ArchLintConfig, CodemapConfig};
+use crate::indexer::{language_for_ext, RepoIndex};
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use tree_sitter::Parser;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -19,6 +21,7 @@ pub struct DepGraph {
     pub file_imports: Vec<FileImport>,
     pub module_deps: BTreeMap<String, BTreeSet<String>>,
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) incomplete_ts_modules: BTreeSet<String>,
 }
 
 impl DepGraph {
@@ -37,8 +40,64 @@ impl DepGraph {
         visited
     }
 
-    pub fn find_cycles(&self, allow_modules: &[String]) -> Vec<Vec<String>> {
-        let allowed: BTreeSet<&str> = allow_modules.iter().map(|s| s.as_str()).collect();
+    pub fn find_cycles(&self, cfg: &ArchLintConfig) -> Result<Vec<Vec<String>>, String> {
+        let allowed: BTreeSet<&str> = cfg.allow_cycle_modules.iter().map(String::as_str).collect();
+        let mut ignored = BTreeSet::new();
+        for edge in &cfg.allow_cycle_edges {
+            let (from, to) = edge
+                .split_once("->")
+                .filter(|(from, to)| {
+                    !from.trim().is_empty() && !to.trim().is_empty() && !to.contains("->")
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "invalid allow_cycle_edges entry {edge}; expected from_module -> to_module"
+                    )
+                })?;
+            ignored.insert((from.trim(), to.trim()));
+        }
+        let rules: Vec<_> = cfg
+            .rules
+            .iter()
+            .filter(|rule| !rule.forbid_imports.is_empty())
+            .map(|rule| {
+                Ok::<_, String>((
+                    build_globset(&rule.from)?,
+                    build_globset(&rule.forbid_imports)?,
+                    build_globset(&rule.allow_files)?,
+                ))
+            })
+            .collect::<Result<_, _>>()?;
+        if rules.iter().any(|(_, _, allow)| !allow.is_empty()) {
+            let mut covered = BTreeMap::new();
+            for imp in &self.file_imports {
+                let mut matching = rules
+                    .iter()
+                    .filter(|(from, to, _)| {
+                        (from.is_match(&imp.file) || from.is_match(&imp.from_module))
+                            && to.is_match(&imp.target_module)
+                    })
+                    .peekable();
+                let permitted = !self.incomplete_ts_modules.contains(&imp.from_module)
+                    && matching.peek().is_some()
+                    && matching.all(|(_, _, allow)| allow.is_match(&imp.file));
+                covered
+                    .entry((imp.from_module.as_str(), imp.target_module.as_str()))
+                    .and_modify(|all: &mut bool| *all &= permitted)
+                    .or_insert(permitted);
+            }
+            ignored.extend(
+                covered
+                    .into_iter()
+                    .filter_map(|(edge, allowed)| allowed.then_some(edge)),
+            );
+        }
+        let mut adjacency = self.module_deps.clone();
+        for (from, to) in ignored {
+            if let Some(targets) = adjacency.get_mut(from) {
+                targets.remove(to);
+            }
+        }
         let mut color: BTreeMap<&str, u8> = BTreeMap::new(); // 0=unvisited, 1=visiting, 2=done
         let mut stack: Vec<&str> = Vec::new();
         let mut seen_keys: BTreeSet<String> = BTreeSet::new();
@@ -89,14 +148,14 @@ impl DepGraph {
             color.insert(u, 2);
         }
 
-        for node in self.module_deps.keys() {
+        for node in adjacency.keys() {
             if allowed.contains(node.as_str()) {
                 continue;
             }
             if color.get(node.as_str()).copied().unwrap_or(0) == 0 {
                 dfs(
                     node.as_str(),
-                    &self.module_deps,
+                    &adjacency,
                     &allowed,
                     &mut color,
                     &mut stack,
@@ -105,7 +164,7 @@ impl DepGraph {
                 );
             }
         }
-        cycles
+        Ok(cycles)
     }
 }
 
@@ -131,10 +190,6 @@ pub fn build_dep_graph(
     let known_modules: BTreeSet<String> = index.modules.keys().cloned().collect();
 
     let go_imp_re = Regex::new(r#""([^"]+)""#).map_err(|e| e.to_string())?;
-    let ts_imp_re = Regex::new(
-        r#"(?:(?:import|export)\s+(?:[^'"]*\s+from\s+)?|import\s*\(\s*)['"]([^'"]+)['"]"#,
-    )
-    .map_err(|e| e.to_string())?;
     let py_from_re =
         Regex::new(r"^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b").map_err(|e| e.to_string())?;
     let rs_use_re =
@@ -175,19 +230,27 @@ pub fn build_dep_graph(
             if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
-                continue;
-            };
             let from_mod = rel_path
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
+            let Ok(src) = fs::read_to_string(path) else {
+                if matches!(ext, "ts" | "tsx" | "mts") {
+                    graph.incomplete_ts_modules.insert(from_mod);
+                }
+                continue;
+            };
 
             let targets: Vec<(usize, String)> = match ext {
                 "go" => extract_go_imports(&src, go_module.as_deref(), &go_imp_re),
                 "ts" | "tsx" | "mts" => {
-                    extract_ts_imports(root, path, &src, &ts_imp_re, &known_modules)
+                    let (targets, incomplete) =
+                        extract_ts_imports(root, path, &src, ext, &known_modules)?;
+                    if incomplete {
+                        graph.incomplete_ts_modules.insert(from_mod.clone());
+                    }
+                    targets
                 }
                 "py" => extract_py_imports(&src, &py_from_re, &known_modules),
                 "rs" => extract_rs_imports(&from_mod, &src, &rs_use_re, &known_modules),
@@ -273,45 +336,89 @@ fn extract_ts_imports(
     root: &Path,
     file_path: &Path,
     src: &str,
-    ts_re: &Regex,
+    ext: &str,
     known_modules: &BTreeSet<String>,
-) -> Vec<(usize, String)> {
-    let mut out = Vec::new();
+) -> Result<(Vec<(usize, String)>, bool), String> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language_for_ext(ext).expect("TypeScript extension"))
+        .map_err(|e| e.to_string())?;
+    let tree = parser
+        .parse(src, None)
+        .ok_or("TypeScript import parsing failed")?;
+    let mut pending = vec![tree.root_node()];
     let parent = file_path.parent().unwrap_or(root);
-    for (idx, line) in src.lines().enumerate() {
-        for cap in ts_re.captures_iter(line) {
-            let spec = &cap[1];
-            if !spec.starts_with('.') {
-                continue;
+    let mut out = Vec::new();
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.named_children(&mut cursor).collect();
+        pending.extend(children.into_iter().rev());
+        let source = match node.kind() {
+            "import_statement" | "export_statement" | "import_require_clause" => {
+                node.child_by_field_name("source")
             }
-            if spec.ends_with(".css")
-                || spec.ends_with(".scss")
-                || spec.ends_with(".sass")
-                || spec.ends_with(".less")
-                || spec.ends_with(".svg")
-                || spec.ends_with(".png")
-                || spec.ends_with(".jpg")
-                || spec.ends_with(".webp")
-                || spec.ends_with(".woff2")
+            "call_expression"
+                if node
+                    .child_by_field_name("function")
+                    .is_some_and(|fun| fun.kind() == "import") =>
             {
-                continue;
+                node.child_by_field_name("arguments").and_then(|args| {
+                    let mut cursor = args.walk();
+                    let source = args
+                        .named_children(&mut cursor)
+                        .find(|arg| arg.kind() != "comment");
+                    source
+                })
             }
-            let joined = normalize_path(&parent.join(spec));
-            let Ok(rel) = joined.strip_prefix(root) else {
-                continue;
-            };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known_modules.contains(&rel_str) {
-                out.push((idx + 1, rel_str));
-            } else if let Some(dir) = Path::new(&rel_str).parent() {
-                let d = dir.to_string_lossy().replace('\\', "/");
-                if known_modules.contains(&d) {
-                    out.push((idx + 1, d));
-                }
+            _ => None,
+        };
+        let Some(source) = source.filter(|source| match source.kind() {
+            "string" => true,
+            "template_string" => {
+                let mut cursor = source.walk();
+                let literal = source
+                    .named_children(&mut cursor)
+                    .all(|node| node.kind() != "template_substitution");
+                literal
+            }
+            _ => false,
+        }) else {
+            continue;
+        };
+        let text = &src[source.byte_range()];
+        let Some(spec) = text.get(1..text.len().saturating_sub(1)) else {
+            continue;
+        };
+        if !spec.starts_with('.') {
+            continue;
+        }
+        if spec.ends_with(".css")
+            || spec.ends_with(".scss")
+            || spec.ends_with(".sass")
+            || spec.ends_with(".less")
+            || spec.ends_with(".svg")
+            || spec.ends_with(".png")
+            || spec.ends_with(".jpg")
+            || spec.ends_with(".webp")
+            || spec.ends_with(".woff2")
+        {
+            continue;
+        }
+        let joined = normalize_path(&parent.join(spec));
+        let Ok(rel) = joined.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if known_modules.contains(&rel_str) {
+            out.push((node.start_position().row + 1, rel_str));
+        } else if let Some(dir) = Path::new(&rel_str).parent() {
+            let d = dir.to_string_lossy().replace('\\', "/");
+            if known_modules.contains(&d) {
+                out.push((node.start_position().row + 1, d));
             }
         }
     }
-    out
+    Ok((out, tree.root_node().has_error()))
 }
 
 fn extract_py_imports(
@@ -392,10 +499,62 @@ mod tests {
             .or_default()
             .insert("d".into());
 
-        let cycles = g.find_cycles(&[]);
+        let cycles = g.find_cycles(&ArchLintConfig::default()).unwrap();
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0], vec!["a", "b", "a"]);
 
-        assert!(g.find_cycles(&["b".into()]).is_empty());
+        assert!(g
+            .find_cycles(&ArchLintConfig {
+                allow_cycle_modules: vec!["b".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+    }
+    #[test]
+    fn exempts_cycle_edge_only_when_all_file_imports_are_allowed() {
+        let api = "web/src/api";
+        let components = "web/src/components";
+        let mut graph = DepGraph {
+            module_deps: BTreeMap::from([
+                (api.into(), BTreeSet::from([components.into()])),
+                (components.into(), BTreeSet::from([api.into()])),
+            ]),
+            file_imports: vec![
+                FileImport {
+                    file: format!("{api}/ws.ts"),
+                    from_module: api.into(),
+                    target_module: components.into(),
+                    line: 1,
+                },
+                FileImport {
+                    file: format!("{components}/X.tsx"),
+                    from_module: components.into(),
+                    target_module: api.into(),
+                    line: 2,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut cfg: ArchLintConfig = toml::from_str(
+            r#"
+[[rules]]
+name = "api-boundary"
+from = ["web/src/api/**"]
+forbid_imports = ["web/src/components"]
+allow_files = ["web/src/api/ws.ts"]
+"#,
+        )
+        .unwrap();
+        assert!(graph.find_cycles(&cfg).unwrap().is_empty());
+        graph.file_imports.push(FileImport {
+            file: format!("{api}/bad.ts"),
+            from_module: api.into(),
+            target_module: components.into(),
+            line: 3,
+        });
+        assert_eq!(graph.find_cycles(&cfg).unwrap().len(), 1);
+        cfg.allow_cycle_edges.push(format!("{components} -> {api}"));
+        assert!(graph.find_cycles(&cfg).unwrap().is_empty());
     }
 }

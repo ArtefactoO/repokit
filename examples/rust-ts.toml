@@ -11,6 +11,7 @@ migrations_dir = "migrations"
 adrs_dir = "docs/adr"
 env_file = ".env.example"
 show_module_deps = true
+strip_dead_doc_refs = true
 
 [doc_lint]
 include = ["AGENTS.md", "README.md", "docs/**/*.md", "crates/*/AGENTS.md", "workers/AGENTS.md", "web/AGENTS.md"]
@@ -32,18 +33,26 @@ reason = "ядро не должно зависеть от transport-слоя и
 
 [arch_lint.file_size]
 max_lines = 500
+strict_ratchet = true
 
 [arch_lint.env_sync]
 env_file = ".env.example"
 
 [arch_lint.duplicates]
 min_lines = 18
+normalize_literals = false
+similarity = 1.0
 
 [arch_lint.comments]
 max_block_lines = 10
 forbid_banners = true
 check_doc_refs = true
+forbid_commented_code = true
+only_changed = true
 require_inline_tags = ["WHY:", "INVARIANT:", "SECURITY:", "SAFETY:", "COMPAT:", "WORKAROUND:", "TODO("]
+
+[arch_lint.sql_safety]
+only_changed = true
 
 [[impact.doc_owners]]
 paths = ["crates/kernel/**"]

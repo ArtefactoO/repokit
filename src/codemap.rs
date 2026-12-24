@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::deps::DepGraph;
+use crate::docrefs::DocRefs;
 use crate::extractors::{
     extract_adrs, extract_env_vars, extract_extra_routes, extract_migrations, extract_openapi,
     extract_package_scripts,
@@ -41,12 +42,31 @@ pub fn render_codemap(
     let _ = writeln!(out, "## Code Modules\n");
     let _ = writeln!(out, "| Module | Files | Key Exported Symbols / Notes |");
     let _ = writeln!(out, "|---|---:|---|");
+    let references = cfg
+        .codemap
+        .strip_dead_doc_refs
+        .then(|| DocRefs::new(root, &cfg.codemap));
     for module in index.modules.values() {
         let mut details = Vec::new();
         if let Some(note) = cfg.codemap.module_notes.get(&module.dir) {
             details.push(note.clone());
         } else if let Some(doc) = &module.doc_summary {
-            details.push(doc.clone());
+            let summary = references
+                .as_ref()
+                .map_or_else(|| doc.clone(), |refs| refs.strip_missing(doc));
+            if !summary.is_empty() {
+                let display = if summary.chars().count() > 130 {
+                    let end = if references.is_some() {
+                        DocRefs::summary_end(&summary, 127)
+                    } else {
+                        summary.char_indices().nth(127).unwrap().0
+                    };
+                    format!("{}...", &summary[..end])
+                } else {
+                    summary
+                };
+                details.push(display);
+            }
         }
 
         let max_syms = cfg.codemap.max_symbols_per_module;
@@ -345,7 +365,7 @@ pub fn run_codemap(
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(&out_path, &rendered)
+    crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     println!(
         "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
@@ -355,4 +375,21 @@ pub fn run_codemap(
         index.all_symbols.len()
     );
     Ok(())
+}
+
+pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), String> {
+    let index = crate::indexer::build_merge_index(root, &cfg.codemap)?;
+    let deps = crate::deps::build_dep_graph(root, &cfg.codemap, &index)?;
+    let rendered = render_codemap(root, cfg, &index, &deps)?;
+    crate::atomicfile::write(output, rendered.as_bytes(), None)
+        .map_err(|e| format!("failed to write {}: {e}", output.display()))
+}
+
+pub fn merge_driver(ours: &Path, theirs: &Path) -> Result<(), String> {
+    let read =
+        |path: &Path| fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+    if read(ours)? == read(theirs)? {
+        return Ok(());
+    }
+    Err("CODEMAP.md needs regeneration. Resolve source conflicts, run repokit sync, then stage the map.".into())
 }

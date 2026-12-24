@@ -1,15 +1,12 @@
 use crate::archlint::collect_arch_violations;
 use crate::codemap::render_codemap;
-use crate::config::Config;
-use crate::deps::DepGraph;
 use crate::doclint::collect_doc_lint_issues;
-use crate::indexer::RepoIndex;
+use crate::{config, deps, indexer};
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFormat {
@@ -43,63 +40,16 @@ struct StopHookInput {
 }
 
 pub fn run_hook_stop(
-    root: &Path,
-    cfg: &Config,
-    index: &RepoIndex,
-    deps: &DepGraph,
+    config_path: Option<&Path>,
     format: HookFormat,
     sync_codemap: bool,
 ) -> Result<bool, String> {
-    let input = read_stdin_payload();
-
-    if should_skip_for_input(&input, format) || !has_dirty_working_tree(root) {
-        if format == HookFormat::Agy {
-            println!("{{}}");
-        }
-        return Ok(true);
-    }
-
-    let mut details = Vec::new();
-
-    // Codemap sync or check (quiet: never pollute stdout for Antigravity JSON protocol)
-    let rendered = render_codemap(root, cfg, index, deps)?;
-    let out_rel = &cfg.codemap.output;
-    let out_path = root.join(out_rel);
-    let existing = fs::read_to_string(&out_path).unwrap_or_default();
-    if existing != rendered {
-        if sync_codemap {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-            }
-            fs::write(&out_path, &rendered)
-                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        } else {
-            details.push(format!(
-                "[codemap] {out_rel} is out of date (run `./scripts/repokit sync`)"
-            ));
-        }
-    }
-
-    let (_, doc_issues) = collect_doc_lint_issues(root, cfg, index)?;
-    for iss in doc_issues {
-        details.push(format!("[doc:{}] {}: {}", iss.code, iss.file, iss.message));
-    }
-
-    let arch_violations = collect_arch_violations(root, &cfg.arch_lint, &cfg.codemap, deps)?;
-    for v in arch_violations {
-        details.push(format!(
-            "[arch:{}] {}:{}: {}",
-            v.rule, v.file, v.line, v.detail
-        ));
-    }
-
-    match format {
-        HookFormat::Agy => {
-            if details.is_empty() {
-                println!("{{}}");
-            } else {
-                let capped: Vec<&str> = details.iter().take(12).map(|s| s.as_str()).collect();
+    let details = collect_stop_issues(config_path, format, sync_codemap);
+    if format == HookFormat::Agy {
+        match details {
+            Ok(details) if details.is_empty() => println!("{{}}"),
+            Ok(details) => {
+                let capped: Vec<&str> = details.iter().take(12).map(String::as_str).collect();
                 let mut reason = format!(
                     "repokit found {} issue(s) — fix before finishing:\n- {}",
                     details.len(),
@@ -111,29 +61,100 @@ pub fn run_hook_stop(
                         details.len() - 12
                     ));
                 }
-                let out = json!({
-                    "decision": "continue",
-                    "reason": reason,
-                });
-                println!("{out}");
+                println!("{}", json!({"decision": "continue", "reason": reason}));
             }
-            // Antigravity expects exit 0 + valid JSON on stdout even when continuing
-            Ok(true)
+            Err(err) => println!("{}", json!({"decision": "continue", "reason": err})),
         }
-        HookFormat::Claude | HookFormat::Codex => {
-            if details.is_empty() {
-                Ok(true)
-            } else {
-                for line in details.iter().take(15) {
-                    eprintln!("  {line}");
-                }
-                if details.len() > 15 {
-                    eprintln!("  ... and {} more", details.len() - 15);
-                }
-                Ok(false)
+        return Ok(true);
+    }
+
+    let details = details?;
+    for line in details.iter().take(15) {
+        eprintln!("  {line}");
+    }
+    if details.len() > 15 {
+        eprintln!("  ... and {} more", details.len() - 15);
+    }
+    Ok(details.is_empty())
+}
+
+fn collect_stop_issues(
+    config_path: Option<&Path>,
+    format: HookFormat,
+    sync_codemap: bool,
+) -> Result<Vec<String>, String> {
+    let (root, path) = config::find_repo_root(config_path)?;
+    let cfg = config::load_config(&path)?;
+    let index = indexer::build_index(&root, &cfg.codemap)?;
+    let deps = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+    let input = read_stdin_payload();
+    if should_skip_for_input(&input, format) {
+        return Ok(Vec::new());
+    }
+
+    match crate::gitdiff::git(&root, &["status", "--porcelain"]) {
+        Ok(status) if !status.is_empty() => {}
+        Err(err) if format == HookFormat::Agy => return Err(err),
+        _ => return Ok(Vec::new()),
+    }
+
+    let mut details = Vec::new();
+
+    // Codemap sync or check (quiet: never pollute stdout for Antigravity JSON protocol)
+    let rendered = render_codemap(&root, &cfg, &index, &deps)?;
+    let out_rel = &cfg.codemap.output;
+    let out_path = root.join(out_rel);
+    let existing = match fs::read_to_string(&out_path) {
+        Ok(existing) => existing,
+        Err(err) if format == HookFormat::Agy && err.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("failed to read {}: {err}", out_path.display()));
+        }
+        Err(_) => String::new(),
+    };
+    if existing != rendered {
+        if sync_codemap {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
             }
+            crate::atomicfile::write(&out_path, rendered.as_bytes(), None)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        } else {
+            details.push(format!(
+                "[codemap] {out_rel} is out of date (run `./scripts/repokit sync`)"
+            ));
         }
     }
+
+    let doc_issues = match collect_doc_lint_issues(&root, &cfg, &index) {
+        Ok((_, issues)) => issues,
+        Err(err) if format == HookFormat::Agy => {
+            details.push(format!("[doc-lint] {err}"));
+            Vec::new()
+        }
+        Err(err) => return Err(err),
+    };
+    for iss in doc_issues {
+        details.push(format!("[doc:{}] {}: {}", iss.code, iss.file, iss.message));
+    }
+
+    let arch_violations =
+        match collect_arch_violations(&root, &cfg.arch_lint, &cfg.codemap, &deps, None) {
+            Ok(violations) => violations,
+            Err(err) if format == HookFormat::Agy => {
+                details.push(format!("[arch-lint] {err}"));
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
+    for v in arch_violations {
+        details.push(format!(
+            "[arch:{}] {}:{}: {}",
+            v.rule, v.file, v.line, v.detail
+        ));
+    }
+
+    Ok(details)
 }
 
 fn read_stdin_payload() -> StopHookInput {
@@ -163,17 +184,6 @@ fn should_skip_for_input(input: &StopHookInput, format: HookFormat) -> bool {
         }
         HookFormat::Claude | HookFormat::Codex => input.stop_hook_active,
     }
-}
-
-fn has_dirty_working_tree(root: &Path) -> bool {
-    let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(root)
-        .output()
-    else {
-        return false;
-    };
-    out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
 }
 
 #[cfg(test)]

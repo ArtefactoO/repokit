@@ -179,7 +179,7 @@ pub fn run_audit(
     );
 
     // 6. Module cycles visibility (informational even if forbid_cycles is off)
-    let cycles = deps.find_cycles(&cfg.arch_lint.allow_cycle_modules);
+    let cycles = deps.find_cycles(&cfg.arch_lint)?;
     check(
         cycles.is_empty(),
         "No cyclic module dependencies",
