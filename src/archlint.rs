@@ -52,6 +52,7 @@ pub fn collect_arch_violations(
         }
 
         if let Some(pat) = &rule.forbid_pattern {
+            let ignore = crate::gitignore::GitIgnore::for_root(root);
             let re = Regex::new(pat)
                 .map_err(|e| format!("invalid arch_lint regex in rule `{}`: {e}", rule.name))?;
             for inc in &codemap_cfg.include_dirs {
@@ -62,6 +63,10 @@ pub fn collect_arch_violations(
                 for entry in WalkDir::new(&base)
                     .sort_by_file_name()
                     .into_iter()
+                    .filter_entry(|e| {
+                        e.file_name().to_str() != Some(".git")
+                            && !ignore.is_ignored_path(root, e.path())
+                    })
                     .flatten()
                 {
                     if !entry.file_type().is_file() {
@@ -124,6 +129,7 @@ pub fn collect_arch_violations(
     // God-file size budget check with per-file ratchet (allow_max)
     if let Some(fs_cfg) = &cfg.file_size {
         if fs_cfg.max_lines > 0 {
+            let ignore = crate::gitignore::GitIgnore::for_root(root);
             let mut seen = std::collections::BTreeSet::new();
             for inc in &codemap_cfg.include_dirs {
                 let base = root.join(inc);
@@ -133,6 +139,10 @@ pub fn collect_arch_violations(
                 for entry in WalkDir::new(&base)
                     .sort_by_file_name()
                     .into_iter()
+                    .filter_entry(|e| {
+                        e.file_name().to_str() != Some(".git")
+                            && !ignore.is_ignored_path(root, e.path())
+                    })
                     .flatten()
                 {
                     if !entry.file_type().is_file() {

@@ -95,6 +95,7 @@ pub fn build_merge_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, 
 
 fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<RepoIndex, String> {
     let mut index = RepoIndex::default();
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
 
     for inc in &cfg.include_dirs {
         let base = root.join(inc);
@@ -107,6 +108,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
             .filter_entry(|e| {
                 let name = e.file_name().to_string_lossy();
                 !(e.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
+                    && !ignore.is_ignored_path(root, e.path())
             })
         {
             let entry = match entry {

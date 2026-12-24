@@ -26,7 +26,12 @@ pub fn check(
             "sql_safety migrations directory does not exist: {dir}"
         ));
     }
-    for entry in WalkDir::new(base).sort_by_file_name() {
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    for entry in WalkDir::new(base)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| !ignore.is_ignored_path(root, e.path()))
+    {
         let entry = entry.map_err(|e| format!("cannot scan migrations: {e}"))?;
         if !entry.file_type().is_file() {
             continue;

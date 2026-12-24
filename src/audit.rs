@@ -162,6 +162,10 @@ pub fn run_audit(
         let is_entrypoint = dir == "."
             || dir.starts_with("cmd/")
             || dir == "cmd"
+            || dir == "e2e"
+            || dir.starts_with("e2e/")
+            || dir == "tests"
+            || dir.starts_with("tests/")
             || dir == "web/src"
             || dir == "src"
             || dir.ends_with("/src")
