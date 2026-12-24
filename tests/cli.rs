@@ -843,6 +843,179 @@ fn impact_shows_openapi_truncation_in_both_output_modes() {
     }
 }
 
+#[test]
+fn gitignore_skips_untracked_ignored_files_across_check_and_codemap() {
+    let repo = Repo::new("gitignore-check");
+    repo.file(
+        ".gitignore",
+        "e2e/tests/flows/\ndocs/scratch.md\nmigrations/*_wip.sql\ngenerated/*\n!generated/keep.ts\n*.local.ts\n",
+    );
+    repo.file(
+        ".repokit.toml",
+        r#"[project]
+name = "gitignore-demo"
+
+[codemap]
+output = "docs/CODEMAP.md"
+include_dirs = ["src", "e2e", "generated"]
+adrs_dir = "docs/adr"
+migrations_dir = "migrations"
+
+[doc_lint]
+files = ["docs/**/*.md"]
+
+[arch_lint.file_size]
+max_lines = 10
+
+[arch_lint.comments]
+max_block_lines = 3
+check_doc_refs = true
+
+[arch_lint.test_hygiene]
+forbid_fixed_sleep = true
+
+[arch_lint.security]
+forbid_hardcoded_secrets = true
+
+[arch_lint.sql_safety]
+forbid_drop = true
+"#,
+    );
+    repo.file("docs/adr/0001-init.md", "# ADR-0001\n");
+    repo.file("migrations/0001_init.sql", "CREATE TABLE items (id INT);\n");
+    repo.file(
+        "src/app.ts",
+        "export function run(): number {\n  return 1;\n}\n",
+    );
+    repo.file("src/tracked.local.ts", "export const trackedFlag = true;\n");
+    repo.git(&[
+        "add",
+        "-f",
+        ".gitignore",
+        ".repokit.toml",
+        "docs/adr/0001-init.md",
+        "migrations/0001_init.sql",
+        "src/app.ts",
+        "src/tracked.local.ts",
+    ]);
+    repo.git(&["commit", "-qm", "initial"]);
+
+    // Ignored untracked files containing violations for every linter.
+    repo.file(
+        "e2e/tests/flows/old.spec.ts",
+        "// ADR-0099\n// line 2\n// line 3\n// line 4\nexport async function stale(page: any) {\n  const token = 'ghp_123456789012345678901234567890123456';\n  await page.waitForTimeout(500);\n  return token;\n}\n// pad1\n// pad2\n// pad3\n",
+    );
+    repo.file("docs/scratch.md", "[broken](missing-file.md)\n");
+    repo.file("migrations/0099_wip.sql", "DROP TABLE items;\n");
+    repo.file(
+        "generated/skip.ts",
+        "export const skipped = 'ghp_123456789012345678901234567890123456';\n",
+    );
+    repo.file("generated/keep.ts", "export const kept = 42;\n");
+
+    let sync = repo.repokit(&["sync"]);
+    assert!(
+        sync.status.success(),
+        "sync failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let codemap = fs::read_to_string(repo.0.join("docs/CODEMAP.md")).unwrap();
+    assert!(!codemap.contains("e2e/tests/flows"), "{codemap}");
+    assert!(!codemap.contains("skipped"), "{codemap}");
+    assert!(codemap.contains("kept"), "{codemap}");
+    assert!(codemap.contains("trackedFlag"), "{codemap}");
+
+    let check = repo.repokit(&["check"]);
+    assert!(
+        check.status.success(),
+        "check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Negated file is NOT ignored, so a violation inside it must still fail check.
+    repo.file(
+        "generated/keep.ts",
+        "// ADR-0099\nexport const kept = 42;\n",
+    );
+    let failed = repo.repokit(&["check"]);
+    assert!(!failed.status.success(), "negated file must be checked");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("generated/keep.ts"), "{stderr}");
+
+    // Tracked file matching *.local.ts in .gitignore must still be checked.
+    repo.file("generated/keep.ts", "export const kept = 42;\n");
+    repo.file(
+        "src/tracked.local.ts",
+        "// ADR-0099\nexport const trackedFlag = true;\n",
+    );
+    let tracked_failed = repo.repokit(&["check"]);
+    assert!(
+        !tracked_failed.status.success(),
+        "tracked file matching .gitignore must still be checked"
+    );
+    let tracked_stderr = String::from_utf8_lossy(&tracked_failed.stderr);
+    assert!(
+        tracked_stderr.contains("src/tracked.local.ts"),
+        "{tracked_stderr}"
+    );
+}
+
+#[test]
+fn gitignore_works_with_nested_config_in_git_repo() {
+    let repo = Repo::new("gitignore-nested");
+    repo.file(".gitignore", "packages/app/tmp_ignored/\n");
+    repo.file(
+        "packages/app/.repokit.toml",
+        "[project]\nname = 'nested'\n[codemap]\noutput = 'CODEMAP.md'\ninclude_dirs = ['src', 'tmp_ignored']\n[arch_lint.comments]\nmax_block_lines = 2\n",
+    );
+    repo.file("packages/app/src/index.ts", "export const ok = 1;\n");
+    repo.commit();
+
+    repo.file(
+        "packages/app/tmp_ignored/bad.ts",
+        "// one\n// two\n// three\nexport const bad = 1;\n",
+    );
+
+    let sync = repo.repokit(&["--config", "packages/app/.repokit.toml", "sync"]);
+    assert!(
+        sync.status.success(),
+        "nested sync failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sync.stdout),
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    let codemap = fs::read_to_string(repo.0.join("packages/app/CODEMAP.md")).unwrap();
+    assert!(!codemap.contains("tmp_ignored"), "{codemap}");
+    assert!(codemap.contains("ok"), "{codemap}");
+}
+
+#[test]
+fn audit_treats_e2e_and_tests_as_entrypoints() {
+    let repo = Repo::new("audit-e2e-entrypoints");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname = 'audit-demo'\n[codemap]\ninclude_dirs = ['src', 'e2e', 'tests', 'internal']\n",
+    );
+    repo.file("src/main.ts", "export const main = 1;\n");
+    repo.file("e2e/runner.ts", "export const runner = 1;\n");
+    repo.file("e2e/agent/client.ts", "export const agent = 1;\n");
+    repo.file("e2e/tests/smoke.spec.ts", "export const smoke = 1;\n");
+    repo.file("tests/integration/api.ts", "export const api = 1;\n");
+    repo.file("internal/unused/orphan.ts", "export const orphan = 1;\n");
+
+    let output = repo.repokit(&["audit"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("internal/unused"), "{stdout}");
+    assert!(!stdout.contains("e2e"), "{stdout}");
+    assert!(!stdout.contains("tests/integration"), "{stdout}");
+}
+
 #[path = "wave2/cases.rs"]
 mod wave2;
 

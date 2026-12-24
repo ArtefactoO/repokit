@@ -47,6 +47,7 @@ pub fn check_comments(
 ) -> Result<Vec<ArchViolation>, String> {
     let allow_set = build_globset(&cfg.allow_files)?;
     let references = DocRefs::new(root, codemap_cfg);
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut seen = std::collections::BTreeSet::new();
     let mut violations = Vec::new();
 
@@ -58,6 +59,9 @@ pub fn check_comments(
         for entry in WalkDir::new(&base)
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
             .flatten()
         {
             if !entry.file_type().is_file() {

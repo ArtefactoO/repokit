@@ -82,6 +82,7 @@ pub fn check_env_sync(
             .map_err(|e| e.to_string())?,
     ];
 
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
     let mut violations = Vec::new();
 
@@ -93,6 +94,9 @@ pub fn check_env_sync(
         for entry in WalkDir::new(&base)
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
             .flatten()
         {
             if !entry.file_type().is_file() {

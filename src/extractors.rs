@@ -44,11 +44,15 @@ pub fn extract_migrations(
     let drop_re = Regex::new(r"(?i)\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z0-9_.\x22]+)")
         .map_err(|e| e.to_string())?;
 
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut files: Vec<_> = fs::read_dir(&dir)
         .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("sql"))
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("sql")
+                && !ignore.is_ignored_path(root, p)
+        })
         .collect();
     files.sort();
 
@@ -139,11 +143,14 @@ pub fn extract_adrs(root: &Path, adrs_dir: &str, min_id: Option<u32>) -> Result<
     }
     let num_re = Regex::new(r"^(\d+)-").map_err(|e| e.to_string())?;
 
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut files: Vec<_> = fs::read_dir(&dir)
         .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+        .filter(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("md") && !ignore.is_ignored_path(root, p)
+        })
         .collect();
     files.sort();
 
@@ -232,6 +239,7 @@ pub fn extract_extra_routes(
             .map_err(|e| e.to_string())?;
     let pkg_re = Regex::new(r"(?m)^\s*package\s+([a-zA-Z0-9_]+)").map_err(|e| e.to_string())?;
 
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     // Collect exported Go path constants like `package deviceprotocol; const Prefix = "/..."`
     let mut pkg_consts: BTreeMap<String, String> = BTreeMap::new();
     for inc in include_dirs {
@@ -239,7 +247,13 @@ pub fn extract_extra_routes(
         if !base.exists() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&base).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&base)
+            .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
+            .flatten()
+        {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -273,6 +287,9 @@ pub fn extract_extra_routes(
         let mut files: Vec<_> = walkdir::WalkDir::new(&base)
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
             .flatten()
             .filter(|e| e.file_type().is_file())
             .map(|e| e.path().to_path_buf())

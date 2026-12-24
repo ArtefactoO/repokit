@@ -255,12 +255,15 @@ fn clean_punctuation(text: &str) -> String {
 }
 
 fn numbered_files<'a>(root: &Path, dir: &'a str) -> impl Iterator<Item = (String, String)> + 'a {
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    let root = root.to_path_buf();
     std::fs::read_dir(root.join(dir))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(move |entry| {
-            if !entry.path().is_file() {
+            let path = entry.path();
+            if !path.is_file() || ignore.is_ignored_path(&root, &path) {
                 return None;
             }
             let name = entry.file_name().into_string().ok()?;

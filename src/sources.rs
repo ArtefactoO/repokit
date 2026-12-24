@@ -27,13 +27,16 @@ pub fn include_paths(root: &Path, dirs: &[String]) -> Vec<std::path::PathBuf> {
 }
 
 pub fn files(root: &Path, dirs: &[String]) -> BTreeSet<String> {
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     include_paths(root, dirs)
         .into_iter()
         .flat_map(|dir| {
+            let ignore = std::sync::Arc::clone(&ignore);
             WalkDir::new(root.join(dir))
                 .into_iter()
-                .filter_entry(|entry| {
+                .filter_entry(move |entry| {
                     !HARD_SKIP_DIRS.contains(&entry.file_name().to_str().unwrap_or(""))
+                        && !ignore.is_ignored_path(root, entry.path())
                 })
                 .filter_map(Result::ok)
                 .filter(|entry| entry.file_type().is_file())

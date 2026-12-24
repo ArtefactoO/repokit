@@ -186,13 +186,16 @@ pub fn build_dep_graph(
     cfg: &CodemapConfig,
     index: &RepoIndex,
 ) -> Result<DepGraph, String> {
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let files = cfg.include_dirs.iter().flat_map(|dir| {
+        let ignore = std::sync::Arc::clone(&ignore);
         WalkDir::new(root.join(dir))
             .sort_by_file_name()
             .into_iter()
-            .filter_entry(|entry| {
+            .filter_entry(move |entry| {
                 let name = entry.file_name().to_string_lossy();
                 !(entry.file_type().is_dir() && HARD_SKIP_DIRS.contains(&name.as_ref()))
+                    && !ignore.is_ignored_path(root, entry.path())
             })
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_file())

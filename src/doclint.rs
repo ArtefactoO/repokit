@@ -232,6 +232,7 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, S
     }
     let set = builder.build().map_err(|e| e.to_string())?;
 
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut matched = std::collections::BTreeMap::new();
     for entry in WalkDir::new(root)
         .follow_links(false)
@@ -240,6 +241,7 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, S
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
             !matches!(name.as_ref(), ".git" | "node_modules" | "target" | "dist")
+                && !ignore.is_ignored_path(root, e.path())
         })
     {
         let Ok(entry) = entry else { continue };

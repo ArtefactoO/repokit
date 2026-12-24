@@ -29,6 +29,7 @@ pub fn check_duplicates(
         return Err("arch_lint.duplicates.similarity must be between 0.5 and 1.0".into());
     }
     let allow_set = build_globset(&cfg.allow_files)?;
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut functions = Vec::new();
     let mut seen = HashSet::new();
 
@@ -40,6 +41,9 @@ pub fn check_duplicates(
         for entry in WalkDir::new(&base)
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
             .flatten()
         {
             if !entry.file_type().is_file() {

@@ -207,6 +207,7 @@ pub fn extract_api_consumers(
     api_scan_dirs: &[String],
     exclude_patterns: &[String],
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let api_re = Regex::new(r#"['"](/api/[a-zA-Z0-9_{}/-]+)['"]"#).map_err(|e| e.to_string())?;
     let mut by_group: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -218,6 +219,9 @@ pub fn extract_api_consumers(
         for entry in WalkDir::new(&base)
             .sort_by_file_name()
             .into_iter()
+            .filter_entry(|e| {
+                e.file_name().to_str() != Some(".git") && !ignore.is_ignored_path(root, e.path())
+            })
             .flatten()
         {
             if !entry.file_type().is_file() {
