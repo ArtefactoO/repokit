@@ -30,15 +30,41 @@ pub struct Config {
 
 fn secret_pattern() -> &'static Regex {
     static PATTERN: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----").unwrap()
+        Regex::new(r"(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})|-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----").unwrap()
     });
     &PATTERN
+}
+
+fn has_secret_left_boundary(text: &str, start: usize) -> bool {
+    if start == 0 {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let prev = bytes[start - 1];
+    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
+        return true;
+    }
+    // Allow string-literal escape delimiters such as `\n`, `\r`, `\t` immediately before a token.
+    if matches!(prev, b'n' | b'r' | b't') && start >= 2 {
+        let mut backslashes = 0usize;
+        let mut idx = start - 1;
+        while idx > 0 && bytes[idx - 1] == b'\\' {
+            backslashes += 1;
+            idx -= 1;
+        }
+        return backslashes % 2 == 1;
+    }
+    false
 }
 
 pub fn secret_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for token in secret_pattern().find_iter(text) {
         if ranges.last().is_some_and(|range| token.start() < range.end) {
+            continue;
+        }
+        let is_pem = token.as_str().starts_with("-----BEGIN ");
+        if !is_pem && !has_secret_left_boundary(text, token.start()) {
             continue;
         }
         let end = match token
@@ -83,6 +109,15 @@ struct Finding {
 
 impl Rule {
     fn hits(&self, text: &str, source: &Source) -> Vec<Finding> {
+        if matches!(self.scope, Scope::Raw) {
+            return secret_ranges(text)
+                .into_iter()
+                .map(|range| Finding {
+                    position: range.start,
+                    expression: range,
+                })
+                .collect();
+        }
         if matches!(self.scope, Scope::JsTls) {
             return sources::descendants(source.tree.root_node())
                 .filter_map(|node| {
@@ -94,7 +129,8 @@ impl Rule {
                     let name = text[key.byte_range()].trim_matches(['\'', '"']);
                     (name == "rejectUnauthorized" && value.kind() == "false").then(|| Finding {
                         position: key.start_byte(),
-                        expression: node.byte_range(),
+                        expression: sources::enclosing_call(source, node.byte_range())
+                            .map_or_else(|| node.byte_range(), |call| call.byte_range()),
                     })
                 })
                 .collect();
@@ -183,7 +219,10 @@ fn go_context(call: tree_sitter::Node<'_>, argument: tree_sitter::Node<'_>, text
     let name = &text[argument.byte_range()];
     if argument.kind() == "identifier" {
         if let Some(binding) = crate::gobindings::binding_type(call, name, text) {
-            return binding.is_some_and(|ty| TYPE.is_match(ty));
+            if let Some(ty) = binding {
+                return TYPE.is_match(ty);
+            }
+            return FALLBACK.is_match(name);
         }
     }
     FALLBACK.is_match(name)

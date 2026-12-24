@@ -265,7 +265,6 @@ fn graph_from_files(
     go_module: Option<&str>,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
-    let go_imp_re = Regex::new(r#""([^"]+)""#).map_err(|e| e.to_string())?;
     let py_from_re =
         Regex::new(r"^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b").map_err(|e| e.to_string())?;
     let rs_use_re =
@@ -283,7 +282,7 @@ fn graph_from_files(
             continue;
         };
         let targets: Vec<(usize, String)> = match ext {
-            "go" => extract_go_imports(&src, go_module, &go_imp_re),
+            "go" => extract_go_imports(&src, go_module)?,
             "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => {
                 let (targets, incomplete) =
                     extract_ts_imports(root, &root.join(&rel), &src, ext, known_modules)?;
@@ -323,48 +322,57 @@ fn graph_from_files(
 }
 
 fn go_module(raw: &str) -> Option<&str> {
-    raw.lines()
-        .find_map(|line| line.trim().strip_prefix("module "))
-        .map(|module| module.trim().trim_matches('"'))
+    raw.lines().find_map(|line| {
+        let code = line.split("//").next().unwrap_or(line).trim();
+        let rest = code.strip_prefix("module")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let token = rest.split_whitespace().next()?;
+        let unquoted = token.trim_matches(['"', '`']);
+        (!unquoted.is_empty()).then_some(unquoted)
+    })
 }
 
-fn extract_go_imports(src: &str, go_module: Option<&str>, imp_re: &Regex) -> Vec<(usize, String)> {
+fn extract_go_imports(src: &str, go_module: Option<&str>) -> Result<Vec<(usize, String)>, String> {
     let Some(module_prefix) = go_module else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let prefix_slash = format!("{module_prefix}/");
-    let mut out = Vec::new();
-    let mut in_import_block = false;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .map_err(|e| format!("tree-sitter go init failed: {e}"))?;
+    let Some(tree) = parser.parse(src, None) else {
+        return Ok(Vec::new());
+    };
 
-    for (idx, line) in src.lines().enumerate() {
-        let t = line.trim();
-        if t.starts_with("//") {
-            continue;
-        }
-        if t.starts_with("import (") {
-            in_import_block = true;
-            continue;
-        }
-        if in_import_block && t.starts_with(')') {
-            in_import_block = false;
-            continue;
-        }
-        if !in_import_block && !t.starts_with("import ") {
-            continue;
-        }
-        if let Some(cap) = imp_re.captures(t) {
-            let import = &cap[1];
-            let module = if import == module_prefix {
-                Some(".")
-            } else {
-                import.strip_prefix(&prefix_slash)
-            };
-            if let Some(module) = module {
-                out.push((idx + 1, module.to_owned()));
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "import_spec" {
+            if let Some(path) = node.child_by_field_name("path") {
+                if let Ok(raw) = path.utf8_text(src.as_bytes()) {
+                    let import = raw.trim().trim_matches(['"', '`']);
+                    let module = if import == module_prefix {
+                        Some(".")
+                    } else {
+                        import.strip_prefix(&prefix_slash)
+                    };
+                    if let Some(module) = module {
+                        out.push((path.start_position().row + 1, module.to_owned()));
+                    }
+                }
             }
+            continue;
+        }
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
-    out
+    Ok(out)
 }
 
 fn extract_ts_imports(

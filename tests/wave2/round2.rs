@@ -495,3 +495,213 @@ fn test_waits_ignore_zero_rust_values_but_detect_wrapped_js_and_rust_pauses() {
         "{found:?}"
     );
 }
+
+#[test]
+fn round3_escaped_newline_token_is_detected_and_redacted() {
+    let repo = Repo::new("round3-escaped-secret");
+    repo.file(
+        ".repokit.toml",
+        &format!(
+            r#"{CONFIG}
+[arch_lint.security]
+[[arch_lint.rules]]
+name = "custom-match"
+from = ["src/**"]
+forbid_pattern = "token=.*"
+"#
+        ),
+    );
+    let body = "Z".repeat(36);
+    repo.file(
+        "src/app.ts",
+        &format!("const token=\"first\\nghp_{body}\";\nconst second=\"a\\tghp_{body}\";\n"),
+    );
+    for fmt in ["text", "json", "github", "gitlab"] {
+        let out = repo.repokit(&["arch-lint", "--format", fmt]);
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(&body),
+            "secret leaked in {fmt}: {combined}"
+        );
+    }
+    let found = issues(&repo.repokit(&["arch-lint", "--format", "json"]));
+    assert!(
+        found.iter().any(|i| i["rule"] == "hardcoded-secret"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn round3_go_module_comment_and_import_forms_keep_affected_targets() {
+    let repo = Repo::new("round3-go-module");
+    repo.file(
+        ".repokit.toml",
+        "[project]\nname='demo'\n[codemap]\ninclude_dirs=['.']\n",
+    );
+    repo.file("go.mod", "module\texample.com/demo // project\n");
+    repo.file("demo.go", "package demo\nfunc Root() {}\n");
+    repo.file(
+        "service/u.go",
+        "package service\nimport (\"example.com/demo\")\nfunc Use() { demo.Root() }\n",
+    );
+    repo.file(
+        "server/s.go",
+        "package server\nimport `example.com/demo/service`\nfunc Serve() { service.Use() }\n",
+    );
+    repo.git(&["init", "-b", "main"]);
+    repo.git(&["config", "user.email", "test@example.com"]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    std::fs::remove_file(repo.0.join("demo.go")).unwrap();
+    let out = repo.repokit(&["impact", "--affected", "--affected-format", "go"]);
+    assert!(out.status.success(), "{:?}", out);
+    let targets: Vec<_> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(targets, ["./server", "./service"]);
+}
+
+#[test]
+fn round3_go_switch_and_select_shadow_outer_route_receiver() {
+    let repo = Repo::new("round3-switch-select");
+    repo.file(
+        ".repokit.toml",
+        &format!(
+            r#"{CONFIG}
+[[arch_lint.route_guards]]
+name = "fresh"
+files = ["src/*.go"]
+route_pattern = 'huma\.Put\([^,]+,\s*"([^"]+)"'
+require_any = ['\brequireFresh\s*\(']
+"#
+        ),
+    );
+    repo.file(
+        "src/wire.go",
+        r#"package wire
+type A struct{}
+type B struct{}
+func (a *A) update() { requireFresh() }
+func (b B) update() {}
+func wire(api API, a *A, i int, stream <-chan B) {
+    switch i {
+    case 1:
+        a := B{}
+        huma.Put(api, "/case", a.update)
+    }
+    select {
+    case a := <-stream:
+        huma.Put(api, "/receive", a.update)
+    }
+    huma.Put(api, "/outer", a.update)
+}
+"#,
+    );
+    let report = issues(&repo.repokit(&["arch-lint", "--format", "json"]));
+    let details: Vec<_> = report
+        .iter()
+        .map(|i| i["detail"].as_str().unwrap())
+        .collect();
+    assert_eq!(details.len(), 2, "{details:?}");
+    assert!(details.iter().any(|d| d.contains("/case")));
+    assert!(details.iter().any(|d| d.contains("/receive")));
+}
+
+#[test]
+fn round3_go_sql_detects_local_context_constructors_and_js_tls_outer_escape() {
+    let repo = Repo::new("round3-sql-and-tls");
+    repo.file(".repokit.toml", &format!("{CONFIG}\n[arch_lint.security]"));
+    repo.file(
+        "src/queries.go",
+        r#"package test
+import "context"
+func read(c context.Context, conn Conn, name string) {
+    ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+    defer cancel()
+    conn.Query(ctx, fmt.Sprintf("SELECT * FROM %s", name))
+    bg := context.Background()
+    conn.Exec(bg, fmt.Sprintf("DELETE FROM %s", name))
+    alias := c
+    conn.QueryRow(alias, fmt.Sprintf("SELECT * FROM %s", name))
+    {
+        ctx := "SELECT $1"
+        conn.Query(ctx, fmt.Sprintf("%s", name))
+    }
+}
+"#,
+    );
+    repo.file(
+        "src/tls.ts",
+        r#"https.request(
+    { "rejectUnauthorized": false },
+    listener,
+) // sec-ok
+https.request( // sec-ok
+    { rejectUnauthorized: false },
+    listener,
+)
+https.request(
+    { "rejectUnauthorized": false },
+    listener,
+)
+"#,
+    );
+    let found = issues(&repo.repokit(&["arch-lint", "--format", "json"]));
+    let items: Vec<_> = found
+        .iter()
+        .map(|i| {
+            (
+                i["file"].as_str().unwrap(),
+                i["rule"].as_str().unwrap(),
+                i["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("src/queries.go", "sql-concat", 6),
+            ("src/queries.go", "sql-concat", 8),
+            ("src/queries.go", "sql-concat", 10),
+            ("src/tls.ts", "insecure-tls", 10),
+        ],
+        "{found:?}"
+    );
+}
+
+#[test]
+fn round3_for_of_destructuring_shadows_outer_query_key() {
+    let repo = Repo::new("round3-for-of-query");
+    repo.file(
+        ".repokit.toml",
+        &format!("{CONFIG}\n[arch_lint.query_keys]\nscan_dirs=['src']"),
+    );
+    repo.file(
+        "src/query.ts",
+        r#"const queryKey = ['project'] as const;
+for (const { queryKey } of options) {
+    queryOptions({ queryKey });
+}
+for (let [queryKey] of list) {
+    useQuery({ queryKey: queryKey });
+}
+const kept = ['kept'] as const;
+for (const { kept: alias } of options) {
+    useQuery({ queryKey: kept });
+    void alias;
+}
+cache.invalidateQueries({ queryKey: ['project'] });
+cache.invalidateQueries({ queryKey: ['kept'] });
+"#,
+    );
+    let found = issues(&repo.repokit(&["arch-lint", "--format", "json"]));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0]["detail"].as_str().unwrap().contains("`project`"));
+}

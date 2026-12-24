@@ -12,18 +12,43 @@ pub fn go_type<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
 
 // A declared binding with an unknown type still shadows outer declarations.
 pub fn binding_type<'a>(call: Node<'_>, name: &str, text: &'a str) -> Option<Option<&'a str>> {
-    fn inferred<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
+    fn inferred<'a>(node: Node<'_>, scope_ref: Node<'_>, text: &'a str) -> Option<&'a str> {
         match node.kind() {
             "composite_literal" => go_type(node.child_by_field_name("type")?, text),
-            "unary_expression" => inferred(node.child_by_field_name("operand")?, text),
-            "call_expression"
-                if node
-                    .child_by_field_name("function")
-                    .is_some_and(|f| &text[f.byte_range()] == "new") =>
-            {
-                let arg = *children(node.child_by_field_name("arguments")?).first()?;
-                matches!(arg.kind(), "identifier" | "type_identifier")
-                    .then(|| &text[arg.byte_range()])
+            "interpreted_string_literal" | "raw_string_literal" => Some("string"),
+            "int_literal" | "float_literal" | "rune_literal" => Some("int"),
+            "true" | "false" => Some("bool"),
+            "unary_expression" => inferred(node.child_by_field_name("operand")?, scope_ref, text),
+            "parenthesized_expression" => inferred(*children(node).first()?, scope_ref, text),
+            "identifier" => {
+                let rhs = &text[node.byte_range()];
+                binding_type(scope_ref, rhs, text).flatten()
+            }
+            "call_expression" => {
+                let func = node.child_by_field_name("function")?;
+                let func_text = &text[func.byte_range()];
+                if func_text == "new" {
+                    let arg = *children(node.child_by_field_name("arguments")?).first()?;
+                    return matches!(arg.kind(), "identifier" | "type_identifier")
+                        .then(|| &text[arg.byte_range()]);
+                }
+                if matches!(
+                    func_text,
+                    "context.Background"
+                        | "context.TODO"
+                        | "context.WithTimeout"
+                        | "context.WithTimeoutCause"
+                        | "context.WithCancel"
+                        | "context.WithCancelCause"
+                        | "context.WithDeadline"
+                        | "context.WithDeadlineCause"
+                        | "context.WithValue"
+                        | "context.WithoutCancel"
+                ) || func_text.ends_with(".Context")
+                {
+                    return Some("context.Context");
+                }
+                None
             }
             _ => None,
         }
@@ -32,7 +57,7 @@ pub fn binding_type<'a>(call: Node<'_>, name: &str, text: &'a str) -> Option<Opt
     fn declared<'a>(node: Node<'_>, name: &str, text: &'a str) -> Option<Option<&'a str>> {
         let named =
             |node: Node<'_>| node.kind() == "identifier" && &text[node.byte_range()] == name;
-        if node.kind() == "range_clause" {
+        if node.kind() == "range_clause" || node.kind() == "receive_statement" {
             let left = node.child_by_field_name("left")?;
             let mut cursor = node.walk();
             let declares = node.children(&mut cursor).any(|child| child.kind() == ":=");
@@ -43,7 +68,14 @@ pub fn binding_type<'a>(call: Node<'_>, name: &str, text: &'a str) -> Option<Opt
                 .into_iter()
                 .position(named)?;
             let right = children(node.child_by_field_name("right")?);
-            return Some(right.get(position).and_then(|node| inferred(*node, text)));
+            let ty = if right.len() == 1 && position == 0 {
+                inferred(right[0], node, text)
+            } else {
+                right
+                    .get(position)
+                    .and_then(|rhs| inferred(*rhs, node, text))
+            };
+            return Some(ty);
         }
         if matches!(
             node.kind(),
@@ -58,7 +90,7 @@ pub fn binding_type<'a>(call: Node<'_>, name: &str, text: &'a str) -> Option<Opt
                 .and_then(|node| go_type(node, text));
             return Some(ty.or_else(|| {
                 let values = children(node.child_by_field_name("value")?);
-                inferred(*values.get(position)?, text)
+                inferred(*values.get(position)?, node, text)
             }));
         }
         None
@@ -66,7 +98,16 @@ pub fn binding_type<'a>(call: Node<'_>, name: &str, text: &'a str) -> Option<Opt
 
     for scope in std::iter::successors(call.parent(), |node| node.parent()) {
         let statements = match scope.kind() {
-            "block" | "source_file" | "type_case" | "default_case" => children(scope),
+            "block" | "source_file" | "statement_list" | "type_case" | "expression_case"
+            | "communication_case" | "default_case" => {
+                let mut stmts = children(scope);
+                if scope.kind() == "communication_case" {
+                    if let Some(comm) = scope.child_by_field_name("communication") {
+                        stmts.push(comm);
+                    }
+                }
+                stmts
+            }
             "if_statement" | "expression_switch_statement" | "type_switch_statement" => scope
                 .child_by_field_name("initializer")
                 .into_iter()

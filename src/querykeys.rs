@@ -170,6 +170,22 @@ fn bindings<'a>(root: Node<'_>, text: &'a str) -> Bindings<'a> {
             scope.insert(&text[name.byte_range()], key);
         }
     }
+    for node in descendants(root).filter(|node| node.kind() == "for_in_statement") {
+        let mut cursor = node.walk();
+        let declares = node
+            .children(&mut cursor)
+            .any(|child| matches!(child.kind(), "const" | "let"));
+        if !declares {
+            continue;
+        }
+        let Some(left) = node.child_by_field_name("left") else {
+            continue;
+        };
+        let scope = bindings.entry(node.id()).or_default();
+        for name in bound_names(left) {
+            scope.insert(&text[name.byte_range()], None);
+        }
+    }
     bindings
 }
 
