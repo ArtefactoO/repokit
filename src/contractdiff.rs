@@ -202,6 +202,32 @@ fn sensitive_parameter(name: &str) -> bool {
     )
 }
 
+fn manifest_toml_error(file: &str, body: &str, err: &toml::de::Error) -> String {
+    // Parser messages can include user-supplied names and values.
+    let reason = [
+        "invalid inline table",
+        "invalid array",
+        "invalid string",
+        "invalid table header",
+        "duplicate key",
+        "unexpected content",
+    ]
+    .into_iter()
+    .find(|reason| err.message().starts_with(reason))
+    .unwrap_or("invalid TOML syntax");
+    if let Some(span) = err.span() {
+        let line = body
+            .bytes()
+            .take(span.start)
+            .filter(|&byte| byte == b'\n')
+            .count()
+            + 1;
+        format!("invalid dependency manifest {file} at line {line}: {reason}")
+    } else {
+        format!("invalid dependency manifest {file}: {reason}")
+    }
+}
+
 fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, String> {
     let mut deps = BTreeMap::new();
     let Some(body) = body else { return Ok(deps) };
@@ -231,7 +257,8 @@ fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, 
             }
         }
         Some("Cargo.toml") => {
-            let document: toml::Value = toml::from_str(body).map_err(|err| invalid(&err))?;
+            let document: toml::Value =
+                toml::from_str(body).map_err(|err| manifest_toml_error(file, body, &err))?;
             for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 if let Some(table) = document.get(kind).and_then(toml::Value::as_table) {
                     deps.extend(table.iter().map(|(name, spec)| {
@@ -245,7 +272,8 @@ fn manifest(file: &str, body: Option<&str>) -> Result<BTreeMap<String, String>, 
             }
         }
         Some("pyproject.toml") => {
-            let document: toml::Value = toml::from_str(body).map_err(|err| invalid(&err))?;
+            let document: toml::Value =
+                toml::from_str(body).map_err(|err| manifest_toml_error(file, body, &err))?;
             let package = regex::Regex::new(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(.*)$").unwrap();
             let canonical = regex::Regex::new(r"[-_.]+").unwrap();
             let mut requirements = BTreeMap::new();
@@ -363,6 +391,7 @@ fn safe_sql_definition(tokens: &[String]) -> String {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut default = false;
+    let mut cases = 0usize;
     for (index, token) in tokens.iter().enumerate() {
         let next = tokens.get(index + 1).map(String::as_str);
         let constraint = match token.as_str() {
@@ -371,7 +400,7 @@ fn safe_sql_definition(tokens: &[String]) -> String {
             "constraint" | "check" | "unique" | "references" | "generated" => true,
             _ => false,
         };
-        if default && depth == 0 && constraint {
+        if default && depth == 0 && cases == 0 && constraint {
             default = false;
         }
         if !default {
@@ -384,6 +413,8 @@ fn safe_sql_definition(tokens: &[String]) -> String {
         match token.as_str() {
             "(" => depth += 1,
             ")" => depth = depth.saturating_sub(1),
+            "case" if default => cases += 1,
+            "end" if default => cases = cases.saturating_sub(1),
             _ => {}
         }
     }

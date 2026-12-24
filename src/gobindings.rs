@@ -1,4 +1,4 @@
-use crate::sources::{children, descendants};
+use crate::sources::children;
 use std::collections::BTreeSet;
 use tree_sitter::Node;
 
@@ -20,14 +20,14 @@ fn resolve<'a>(
     call: Node<'_>,
     name: &str,
     text: &'a str,
-    visited: &mut BTreeSet<usize>,
+    visited: &mut BTreeSet<(usize, String)>,
     depth: usize,
 ) -> Option<Option<&'a str>> {
     fn inferred<'a>(
         node: Node<'_>,
         scope_ref: Node<'_>,
         text: &'a str,
-        visited: &mut BTreeSet<usize>,
+        visited: &mut BTreeSet<(usize, String)>,
         depth: usize,
     ) -> Option<&'a str> {
         if depth >= 16 {
@@ -86,15 +86,16 @@ fn resolve<'a>(
         }
     }
 
-    let binding = find_binding(call, name, text)?;
+    let binding = find_binding(call, name, text, false)?;
     let ty = binding.ty.and_then(|node| go_type(node, text));
     let inferred = ty.or_else(|| {
         let value = binding.value?;
-        if !visited.insert(binding.node.id()) {
+        let key = (binding.node.id(), name.to_owned());
+        if !visited.insert(key.clone()) {
             return None;
         }
         let ty = inferred(value, binding.node, text, visited, depth);
-        visited.remove(&binding.node.id());
+        visited.remove(&key);
         ty
     });
     Some(inferred)
@@ -119,7 +120,7 @@ fn declaration<'tree>(node: Node<'tree>, name: &str, text: &str) -> Option<Bindi
             }
             (None, None)
         }
-        "short_var_declaration" => {
+        "short_var_declaration" | "assignment_statement" => {
             let position = children(node.child_by_field_name("left")?)
                 .into_iter()
                 .position(named)?;
@@ -145,14 +146,53 @@ pub fn binding_value<'tree>(
     name: &str,
     text: &str,
 ) -> Option<Option<Node<'tree>>> {
-    find_binding(call, name, text).map(|binding| binding.value)
+    find_binding(call, name, text, true).map(|binding| binding.value)
 }
 
 pub fn binding_is_const(call: Node<'_>, name: &str, text: &str) -> Option<bool> {
-    find_binding(call, name, text).map(|binding| binding.node.kind() == "const_spec")
+    find_binding(call, name, text, false).map(|binding| binding.node.kind() == "const_spec")
 }
 
-fn find_binding<'tree>(call: Node<'tree>, name: &str, text: &str) -> Option<Binding<'tree>> {
+fn conditional_reassignment<'tree>(
+    statement: Node<'tree>,
+    call: Node<'tree>,
+    name: &str,
+    text: &str,
+) -> bool {
+    if !matches!(
+        statement.kind(),
+        "block"
+            | "if_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+            | "for_statement"
+    ) {
+        return false;
+    }
+    let binding = find_binding(call, name, text, false).map(|binding| binding.node);
+    let mut pending = vec![statement];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "func_literal" {
+            continue;
+        }
+        if node.kind() == "assignment_statement"
+            && declaration(node, name, text).is_some()
+            && find_binding(node, name, text, false).map(|binding| binding.node) == binding
+        {
+            return true;
+        }
+        pending.extend(children(node));
+    }
+    false
+}
+
+fn find_binding<'tree>(
+    call: Node<'tree>,
+    name: &str,
+    text: &str,
+    include_assignments: bool,
+) -> Option<Binding<'tree>> {
     for scope in std::iter::successors(call.parent(), |node| node.parent()) {
         let statements = match scope.kind() {
             "block" | "source_file" | "statement_list" | "type_case" | "expression_case"
@@ -186,15 +226,28 @@ fn find_binding<'tree>(call: Node<'tree>, name: &str, text: &str) -> Option<Bind
             .rev()
             .filter(|node| scope.kind() == "source_file" || node.end_byte() <= call.start_byte())
         {
-            let found = if matches!(node.kind(), "var_declaration" | "const_declaration") {
-                descendants(node)
-                    .filter(|node| {
-                        matches!(node.kind(), "var_spec" | "const_spec") && *node != call
+            let found = match node.kind() {
+                "var_declaration" | "const_declaration" => children(node)
+                    .into_iter()
+                    .flat_map(|child| {
+                        if child.kind() == "var_spec_list" {
+                            children(child)
+                        } else {
+                            vec![child]
+                        }
                     })
-                    .find_map(|node| declaration(node, name, text))
-            } else {
-                declaration(node, name, text)
+                    .rev()
+                    .find_map(|spec| declaration(spec, name, text)),
+                "assignment_statement" if !include_assignments => None,
+                _ => declaration(node, name, text),
             };
+            if include_assignments && conditional_reassignment(node, call, name, text) {
+                return Some(Binding {
+                    node,
+                    ty: None,
+                    value: None,
+                });
+            }
             if let Some(binding) = found {
                 return Some(binding);
             }

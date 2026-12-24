@@ -74,9 +74,7 @@ fn analyze(root: &Path, cfg: &Config, changes: &Changes) -> Result<Impact, Strin
     let dirs = crate::sources::include_paths(root, &cfg.codemap.include_dirs);
     let in_scope = |file: &str| {
         let path = Path::new(file);
-        affected_language(file).is_some()
-            && crate::sources::included(path)
-            && dirs.iter().any(|dir| path.starts_with(dir))
+        affected_language(file).is_some() && crate::sources::includes_file(&dirs, path)
     };
     let mut original_files = BTreeSet::new();
     let mut original_go_manifests = BTreeSet::new();

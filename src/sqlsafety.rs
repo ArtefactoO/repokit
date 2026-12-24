@@ -87,6 +87,9 @@ fn lint(file: &str, src: &str, cfg: &SqlSafetyConfig) -> Vec<ArchViolation> {
         if cfg.forbid_drop_table && !dropped.is_empty() {
             add("drop-table", "DROP TABLE in an Up migration".into());
         }
+        if cfg.forbid_truncate && starts(tokens, &["truncate"]) {
+            add("truncate", "TRUNCATE in an Up migration".into());
+        }
         if let Some((name, actions)) = alteration {
             for action in top_level(actions, ",") {
                 if cfg.forbid_not_null_without_default {

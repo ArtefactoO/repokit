@@ -245,10 +245,10 @@ fn graph_from_files(
         let mut targets: Vec<(usize, String)> = match ext {
             "go" => {
                 let module = Path::new(&from_mod).ancestors().find_map(|dir| {
-                    let path = dir.join("go.mod").to_string_lossy().into_owned();
-                    let path = crate::gitdiff::repo_path(&path);
-                    let prefix = go_manifests.entry(path.to_owned()).or_insert_with(|| {
-                        read(path).map(|manifest| go_module(&manifest).map(str::to_owned))
+                    let path =
+                        crate::gitdiff::normalized_path(&dir.join("go.mod").to_string_lossy());
+                    let prefix = go_manifests.entry(path.clone()).or_insert_with(|| {
+                        read(&path).map(|manifest| go_module(&manifest).map(str::to_owned))
                     });
                     prefix.as_ref().map(|prefix| (dir, prefix.clone()))
                 });
@@ -347,8 +347,12 @@ fn extract_go_imports(
                         import.strip_prefix(&prefix_slash)
                     };
                     if let Some(module) = module {
-                        let target = dir.join(module);
-                        let target = crate::gitdiff::normalized_path(&target.to_string_lossy());
+                        let target = if module.is_empty() {
+                            dir.to_path_buf()
+                        } else {
+                            dir.join(module)
+                        };
+                        let target = normalized_module(&target);
                         out.push((path.start_position().row + 1, target));
                     }
                 }
@@ -462,6 +466,11 @@ fn extract_ts_imports(
     Ok((out, tree.root_node().has_error()))
 }
 
+fn normalized_module(path: &Path) -> String {
+    let path: PathBuf = path.components().collect();
+    crate::gitdiff::normalized_path(&path.to_string_lossy())
+}
+
 fn extract_py_imports(
     file: &str,
     src: &str,
@@ -499,16 +508,13 @@ fn extract_py_imports(
                     .ancestors()
                     .nth(level - 1)
                     .and_then(|base| {
-                        let candidate = base.join(&path);
-                        let candidate =
-                            crate::gitdiff::normalized_path(&candidate.to_string_lossy());
+                        let candidate = normalized_module(&base.join(&path));
                         matches(&candidate).then_some(candidate)
                     })
             } else {
                 // Prefer the nearest ancestor import root, then an unambiguous repository suffix.
                 let local = Path::new(module_dir(file)).ancestors().find_map(|base| {
-                    let candidate = base.join(&path).to_string_lossy().into_owned();
-                    let candidate = crate::gitdiff::normalized_path(&candidate);
+                    let candidate = normalized_module(&base.join(&path));
                     matches(&candidate).then_some(candidate)
                 });
                 local.or_else(|| {
@@ -529,6 +535,27 @@ fn extract_py_imports(
                 })
             };
             if let Some(target) = target {
+                if node.kind() == "import_from_statement" && known_modules.contains(&target) {
+                    for item in node.children_by_field_name("name", &mut node.walk()) {
+                        let name = item.child_by_field_name("name").unwrap_or(item);
+                        let path = source.uncommented[name.byte_range()].replace('.', "/");
+                        let candidate = normalized_module(&Path::new(&target).join(path));
+                        let file = format!("{candidate}.py");
+                        let prefix = format!("{candidate}/");
+                        let is_pkg = files
+                            .range(prefix.clone()..)
+                            .take_while(|file| file.starts_with(&prefix))
+                            .any(|file| file.ends_with(".py"));
+                        if is_pkg || files.contains(&file) {
+                            let module = if is_pkg {
+                                candidate.as_str()
+                            } else {
+                                module_dir(&file)
+                            };
+                            out.push((item.start_position().row + 1, module.to_owned()));
+                        }
+                    }
+                }
                 let target = if known_modules.contains(&target) {
                     target
                 } else {
@@ -631,16 +658,23 @@ fn extract_rs_imports(
                     _ => candidate.push(part),
                 }
             }
-            while candidate != base && candidate.starts_with(base) {
-                let module = candidate.to_string_lossy();
-                if known_modules.contains(module.as_ref()) {
-                    out.push((arg.start_position().row + 1, module.into_owned()));
+            while candidate.starts_with(base) {
+                let module = normalized_module(&candidate);
+                // foo.rs owns foo even when foo/ holds additional modules.
+                if candidate != base {
+                    let flat = format!("{module}.rs");
+                    if files.contains(&flat) {
+                        if flat != file {
+                            out.push((arg.start_position().row + 1, flat));
+                        }
+                        break;
+                    }
+                }
+                if known_modules.contains(&module) {
+                    out.push((arg.start_position().row + 1, module));
                     break;
                 }
-                // Rust's foo.rs and foo/mod.rs both declare foo.
-                let flat = format!("{module}.rs");
-                if flat != file && files.contains(&flat) {
-                    out.push((arg.start_position().row + 1, flat));
+                if candidate == base {
                     break;
                 }
                 candidate.pop();

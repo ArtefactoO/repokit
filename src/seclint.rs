@@ -25,6 +25,16 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub forbid_sql_concat: bool,
     #[serde(default)]
+    pub forbid_sql_without_ctx: bool,
+    #[serde(default)]
+    pub forbid_hardcoded_dsn: bool,
+    #[serde(default)]
+    pub forbid_hardcoded_hosts: bool,
+    #[serde(default)]
+    pub forbid_hardcoded_urls: bool,
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    #[serde(default)]
     pub allow_files: Vec<String>,
     #[serde(default)]
     pub only_changed: bool,
@@ -123,6 +133,7 @@ enum Scope {
     Code,
     Argument(Regex),
     GoSql(Regex),
+    GoSqlWithoutContext,
     PythonSql(Regex),
     JsTls,
     YamlLoader(Regex),
@@ -183,6 +194,28 @@ impl Rule {
                         (formatted.is_match(&search[range.clone()])
                             || concatenated_sql(query, text, package_consts, true))
                         .then_some(range)
+                    }
+                    Scope::GoSqlWithoutContext => {
+                        let call = call?;
+                        let args = call.child_by_field_name("arguments")?;
+                        let query = *sources::children(args).first()?;
+                        let receiver = call
+                            .child_by_field_name("function")?
+                            .child_by_field_name("operand")?;
+                        let code = &source.uncommented;
+                        let sql_receiver = crate::gobindings::binding_type(
+                            call,
+                            &code[receiver.byte_range()],
+                            code,
+                        )
+                        .flatten()
+                        .is_some_and(|ty| {
+                            matches!(ty, "sql.DB" | "sql.Tx" | "sql.Stmt" | "sql.Conn")
+                        });
+                        let sql_argument =
+                            sources::descendants(query).any(|node| sql_literal(node, text, "go"));
+                        (sql_receiver || sql_argument && !go_context(call, query, code))
+                            .then(|| query.byte_range())
                     }
                     Scope::PythonSql(sql) => {
                         let call = call?;
@@ -390,6 +423,14 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
             YamlLoader(Regex::new(r"^(?:yaml\s*\.\s*)?(?:SafeLoader|CSafeLoader)$").unwrap()),
         );
     }
+    if cfg.forbid_sql_without_ctx && lang == "go" {
+        add(
+            "sql-without-ctx",
+            "use a context-aware SQL method",
+            r"\.\s*(?:Exec|Query|QueryRow|Prepare)\s*\(",
+            Scope::GoSqlWithoutContext,
+        );
+    }
     if cfg.forbid_sql_concat {
         match lang {
             "go" => add(
@@ -413,6 +454,184 @@ fn rules(cfg: &Config, lang: &str) -> Vec<Rule> {
         }
     }
     rules
+}
+
+const NAMESPACE_HOSTS: &[&str] = &[
+    "www.w3.org",
+    "w3.org",
+    "json-schema.org",
+    "schemas.xmlsoap.org",
+];
+
+fn url_host(target: &str) -> Option<&str> {
+    let authority = target.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if let Some(ipv6) = host_port.strip_prefix('[') {
+        let address = ipv6.split_once(']')?.0;
+        address.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(&host_port[..address.len() + 2]);
+    }
+    let host = host_port.split(':').next()?.trim_end_matches('.');
+    (!host.is_empty()
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_')))
+    .then_some(host)
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address == std::net::Ipv4Addr::LOCALHOST || address.is_private())
+}
+
+fn literal_infrastructure(text: &str, cfg: &Config) -> Vec<(&'static str, usize, String)> {
+    static URL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(https?|postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?)://([^\s"'`<>]+)"#).unwrap()
+    });
+    static TOKEN: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"[a-zA-Z0-9_.-]+").unwrap());
+    let allowed = |host: &str| {
+        cfg.allow_hosts.iter().any(|entry| {
+            entry
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(host.trim_end_matches('.'))
+        })
+    };
+    let mut findings = Vec::new();
+    let mut urls = Vec::new();
+    for capture in URL.captures_iter(text) {
+        let full = capture.get(0).unwrap();
+        if text[..full.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.'))
+        {
+            continue;
+        }
+        urls.push(full.range());
+        let scheme = capture[1].to_ascii_lowercase();
+        let http = matches!(scheme.as_str(), "http" | "https");
+        let target = capture[2].trim_end_matches([')', ',', ';', '}']);
+        let host = url_host(target);
+        if cfg.forbid_hardcoded_dsn
+            && !http
+            && (host.is_some()
+                || target.starts_with('/')
+                    && target
+                        .split(['?', '#'])
+                        .next()
+                        .is_some_and(|path| !path.trim_matches('/').is_empty()))
+        {
+            findings.push((
+                "hardcoded-dsn",
+                full.start(),
+                format!("hardcoded {scheme} DSN"),
+            ));
+        }
+        let Some(host) = host.filter(|host| !allowed(host)) else {
+            continue;
+        };
+        if cfg.forbid_hardcoded_urls
+            && http
+            && !NAMESPACE_HOSTS
+                .iter()
+                .any(|namespace| host.eq_ignore_ascii_case(namespace))
+        {
+            findings.push((
+                "hardcoded-url",
+                full.start(),
+                format!(
+                    "hardcoded URL origin {scheme}://{}",
+                    host.to_ascii_lowercase()
+                ),
+            ));
+        }
+        if cfg.forbid_hardcoded_hosts && is_local_host(host) {
+            findings.push((
+                "hardcoded-host",
+                full.start(),
+                format!("hardcoded host {}", host.to_ascii_lowercase()),
+            ));
+        }
+    }
+    if cfg.forbid_hardcoded_hosts {
+        for token in TOKEN.find_iter(text) {
+            let host = token.as_str().trim_end_matches('.');
+            let next = urls.partition_point(|url| url.end <= token.start());
+            if urls.get(next).is_some_and(|url| url.start < token.end())
+                || text[..token.start()]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                || text[token.end()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+                || !is_local_host(host)
+                || allowed(host)
+            {
+                continue;
+            }
+            findings.push((
+                "hardcoded-host",
+                token.start(),
+                format!("hardcoded host {}", host.to_ascii_lowercase()),
+            ));
+        }
+    }
+    findings
+}
+
+fn infrastructure_violations(
+    file: &str,
+    text: &str,
+    source: &Source,
+    cfg: &Config,
+) -> Vec<ArchViolation> {
+    if !cfg.forbid_hardcoded_dsn && !cfg.forbid_hardcoded_hosts && !cfg.forbid_hardcoded_urls {
+        return Vec::new();
+    }
+    let mut violations = Vec::new();
+    for node in sources::descendants(source.tree.root_node()).filter(|node| {
+        matches!(
+            node.kind(),
+            "string"
+                | "string_literal"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+                | "template_string"
+        )
+    }) {
+        let range = node.byte_range();
+        let mut start = range.start;
+        // Examine literal chunks independently of any interpolated code.
+        for interpolation in sources::children(node)
+            .into_iter()
+            .filter(|child| matches!(child.kind(), "interpolation" | "template_substitution"))
+            .map(|child| child.byte_range())
+            .chain(std::iter::once(range.end..range.end))
+        {
+            for (rule, offset, detail) in
+                literal_infrastructure(&text[start..interpolation.start], cfg)
+            {
+                let position = start + offset;
+                if !source.escaped_at(text, position, range.clone(), &["sec-ok", "arch-ok"]) {
+                    violations.push(ArchViolation {
+                        rule: rule.into(),
+                        file: file.into(),
+                        line: source.line(position),
+                        detail,
+                        reason: "read infrastructure addresses from configuration".into(),
+                    });
+                }
+            }
+            start = interpolation.end;
+        }
+    }
+    violations
 }
 
 fn secret_config(file: &str) -> bool {
@@ -538,7 +757,9 @@ pub fn check(
                 .iter()
                 .any(|pattern| file.contains(pattern));
         let scan_secrets = cfg.forbid_secrets && (scan_code || secret_config(&file));
-        if !scan_secrets && (!scan_code || rules.is_empty()) {
+        let scan_infra =
+            cfg.forbid_hardcoded_dsn || cfg.forbid_hardcoded_hosts || cfg.forbid_hardcoded_urls;
+        if !scan_secrets && (!scan_code || rules.is_empty() && !scan_infra) {
             continue;
         }
         let bytes = fs::read(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
@@ -571,6 +792,7 @@ pub fn check(
             }
         }
         let Some(source) = source else { continue };
+        violations.extend(infrastructure_violations(&file, text, &source, cfg));
         let package_consts = if cfg.forbid_sql_concat && extension(&file) == "go" {
             let dir = crate::deps::module_dir(&file);
             let packages = go_constants
@@ -601,6 +823,78 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infrastructure_literals_validate_ip_ranges_schemes_and_host_allowlist() {
+        let config: Config = toml::from_str(
+            r#"
+forbid_hardcoded_dsn = true
+forbid_hardcoded_hosts = true
+forbid_hardcoded_urls = true
+allow_hosts = ["LOCALHOST", "172.20.1.1", "ALLOWED.EXAMPLE"]
+"#,
+        )
+        .unwrap();
+        for scheme in [
+            "postgres",
+            "postgresql",
+            "mysql",
+            "redis",
+            "rediss",
+            "mongodb",
+            "mongodb+srv",
+            "amqp",
+            "amqps",
+        ] {
+            let findings =
+                literal_infrastructure(&format!("{scheme}://user:marker@host.example/db"), &config);
+            assert_eq!(
+                findings,
+                [("hardcoded-dsn", 0, format!("hardcoded {scheme} DSN"))]
+            );
+        }
+        for host in [
+            "127.0.0.1",
+            "10.0.255.1",
+            "192.168.10.1",
+            "172.16.0.0",
+            "172.31.255.255",
+        ] {
+            assert_eq!(
+                literal_infrastructure(host, &config),
+                [("hardcoded-host", 0, format!("hardcoded host {host}"))]
+            );
+        }
+        for safe in [
+            "postgres://",
+            "postgres:///?sslmode=require",
+            "127.0.0.2",
+            "10.0.256.1",
+            "v10.0.0.1",
+            "private-10.0.0.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "172.20.1.1",
+            "localhost",
+            "https://allowed.example/path",
+            "http://www.w3.org/2001/XMLSchema",
+            "https://w3.org/ns",
+            "http://json-schema.org/draft",
+            "http://schemas.xmlsoap.org/wsdl",
+            "custom-http://api.example/foo",
+        ] {
+            assert!(literal_infrastructure(safe, &config).is_empty(), "{safe}");
+        }
+        let http = "https://user:private-marker@www.example.org:443/a?secret=query-marker#fragment";
+        assert_eq!(
+            literal_infrastructure(http, &config),
+            [(
+                "hardcoded-url",
+                0,
+                "hardcoded URL origin https://www.example.org".into()
+            )]
+        );
+    }
 
     #[test]
     fn recognizes_secret_shapes_in_literals_without_emitting_values() {

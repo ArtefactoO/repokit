@@ -48,7 +48,14 @@ pub fn walk<'a>(
         })
 }
 
-pub fn included(path: &Path) -> bool {
+pub fn includes_file(roots: &[std::path::PathBuf], file: &Path) -> bool {
+    roots.iter().any(|root| {
+        file.strip_prefix(root)
+            .is_ok_and(|relative| relative.parent().is_some_and(included_dirs))
+    })
+}
+
+fn included_dirs(path: &Path) -> bool {
     path.components().all(|component| {
         !component
             .as_os_str()
@@ -61,8 +68,7 @@ pub fn include_paths(root: &Path, dirs: &[String]) -> Vec<std::path::PathBuf> {
     dirs.iter()
         .filter_map(|dir| {
             let path = crate::deps::normalize_path(&root.join(repo_path(dir)));
-            let relative = path.strip_prefix(root).ok()?;
-            included(relative).then(|| relative.to_owned())
+            path.strip_prefix(root).ok().map(Path::to_owned)
         })
         .collect()
 }

@@ -167,7 +167,7 @@ fn comment_blocks<'a>(root: tree_sitter::Node<'_>, src: &'a str) -> Vec<Comment<
                         .map(|s| {
                             let s = s.trim();
                             s.strip_prefix("* ")
-                                .unwrap_or(if matches!(s, "*" | "!") { "" } else { s })
+                                .unwrap_or(if matches!(s, "*" | "!") { &s[..0] } else { s })
                                 .trim()
                         })
                         .collect(),
@@ -278,7 +278,7 @@ impl CommentContext<'_> {
 
         for (offset, &body) in block.lines.iter().enumerate() {
             let line = block.line + offset;
-            if !changed(line) {
+            if body.is_empty() || !changed(line) {
                 continue;
             }
             if self.cfg.forbid_banners && BANNER.is_match(body) {

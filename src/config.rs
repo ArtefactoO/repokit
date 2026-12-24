@@ -186,6 +186,8 @@ pub struct SqlSafetyConfig {
     pub forbid_drop_table: bool,
     #[serde(default = "default_true")]
     pub forbid_drop_column: bool,
+    #[serde(default)]
+    pub forbid_truncate: bool,
     #[serde(default = "default_true")]
     pub forbid_index_without_concurrently: bool,
     #[serde(default = "default_true")]
@@ -339,11 +341,17 @@ pub fn find_repo_root(explicit_config: Option<&Path>) -> Result<(PathBuf, PathBu
         let abs = std::path::absolute(cfg)
             .map_err(|e| format!("cannot open config {}: {e}", cfg.display()))?;
         fs::metadata(&abs).map_err(|e| format!("cannot open config {}: {e}", cfg.display()))?;
-        let root = abs
+        let parent = abs
             .parent()
-            .ok_or_else(|| format!("config path has no parent: {}", abs.display()))?
-            .to_path_buf();
-        return Ok((root, abs));
+            .ok_or_else(|| format!("config path has no parent: {}", abs.display()))?;
+        let root = parent
+            .canonicalize()
+            .map_err(|e| format!("cannot open config directory {}: {e}", parent.display()))?;
+        let name = abs
+            .file_name()
+            .ok_or_else(|| format!("config path has no file name: {}", abs.display()))?;
+        let config = root.join(name);
+        return Ok((root, config));
     }
 
     let mut dir = std::env::current_dir().map_err(|e| format!("cannot get cwd: {e}"))?;

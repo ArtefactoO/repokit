@@ -598,7 +598,7 @@ fn audit_only_accepts_real_stop_commands_and_checks_local_wrappers() {
 }
 
 #[test]
-fn include_roots_inside_hard_skips_stay_excluded() {
+fn explicit_roots_are_scanned_and_hard_skips_below_them_are_excluded() {
     let repo = Repo::new("review-include-roots");
     repo.file(
         ".repokit.toml",
@@ -606,16 +606,25 @@ fn include_roots_inside_hard_skips_stay_excluded() {
 [project]
 name = "fixture"
 [codemap]
-include_dirs = ["src/./node_modules/package", "src/foo/../target/debug", "src/allowed"]
+include_dirs = ["src/./node_modules/package", "src/target/debug", "src/allowed"]
 [arch_lint.test_hygiene]
 "#,
     );
-    for dir in ["node_modules/package", "target/debug", "allowed"] {
+    for dir in [
+        "node_modules/package",
+        "target/debug",
+        "allowed",
+        "allowed/target",
+    ] {
         repo.file(&format!("src/{dir}/delay.test.ts"), "setTimeout(fn, 30);");
     }
     let report = json_output(&repo.repokit(&["arch-lint", "--format", "json"]));
-    assert_eq!(report["count"], 1, "{report}");
-    assert_eq!(report["issues"][0]["file"], "src/allowed/delay.test.ts");
+    assert_eq!(report["count"], 3, "{report}");
+    assert!(report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|issue| { issue["file"] != "src/allowed/target/delay.test.ts" }));
 }
 
 #[test]

@@ -121,16 +121,27 @@ fn collect_stop_issues(
         root.join(out_rel)
     };
     let existing = match fs::read_to_string(&out_path) {
-        Ok(existing) => existing,
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            return Err(format!("failed to read {}: {err}", out_path.display()));
-        }
-        Err(_) => String::new(),
+        Ok(existing) => Some(existing),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("failed to read {}: {err}", out_path.display())),
     };
-    if existing != rendered {
+    if existing.as_deref() != Some(&rendered) {
         if sync_codemap {
-            crate::atomicfile::write_project(&root, Path::new(out_rel), rendered.as_bytes(), None)
+            if existing
+                .as_deref()
+                .is_some_and(|map| !crate::codemap::is_generated(map))
+            {
+                details.push(format!("[codemap] preserved existing handwritten {out_rel}; use an explicit codemap command to replace it"));
+            } else {
+                let expected = existing.as_deref().map(str::as_bytes);
+                crate::atomicfile::write_project(
+                    &root,
+                    Path::new(out_rel),
+                    rendered.as_bytes(),
+                    expected,
+                )
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            }
         } else {
             details.push(format!(
                 "[codemap] {out_rel} is out of date (run `./scripts/repokit sync`)"

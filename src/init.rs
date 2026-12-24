@@ -25,7 +25,7 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         }
     }
     if include_dirs.is_empty() {
-        include_dirs.push("src".to_string());
+        include_dirs.push(".".to_string());
     }
 
     let has_go = root.join("go.mod").is_file();
@@ -152,8 +152,69 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         let _ = writeln!(toml, "max_agents_lines = 80");
         let _ = writeln!(toml, "max_domain_agents_lines = 45\n");
 
-        let _ = writeln!(toml, "[arch_lint.file_size]");
-        let _ = writeln!(toml, "max_lines = 600\n");
+        toml.push_str(
+            r#"[arch_lint]
+forbid_cycles = true
+
+[arch_lint.file_size]
+max_lines = 600
+strict_ratchet = true
+
+[arch_lint.comments]
+max_block_lines = 10
+forbid_banners = true
+check_doc_refs = true
+forbid_commented_code = true
+
+[arch_lint.duplicates]
+min_lines = 18
+similarity = 0.85
+
+[arch_lint.test_hygiene]
+forbid_fixed_sleep = true
+
+[arch_lint.security]
+forbid_secrets = true
+forbid_insecure_tls = true
+forbid_sql_concat = true
+forbid_hardcoded_dsn = true
+forbid_hardcoded_hosts = true
+"#,
+        );
+        if has_go {
+            toml.push_str("forbid_sql_without_ctx = true\n");
+        }
+        if migrations_dir.is_some() {
+            toml.push_str(
+                r#"
+[arch_lint.sql_safety]
+forbid_drop_table = true
+forbid_drop_column = true
+forbid_truncate = true
+forbid_not_null_without_default = true
+forbid_index_without_concurrently = true
+"#,
+            );
+        }
+        if env_file.is_some() {
+            toml.push_str("\n[arch_lint.env_sync]\n");
+        }
+        if let Some(manifest) = package_json {
+            let path = root.join(manifest);
+            let content = fs::read_to_string(&path)
+                .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+            if content.contains(r#""@tanstack/react-query""#) {
+                let scan_dirs = toml::Value::Array(
+                    include_dirs
+                        .iter()
+                        .cloned()
+                        .map(toml::Value::String)
+                        .collect(),
+                );
+                let _ = writeln!(toml, "\n[arch_lint.query_keys]\nscan_dirs = {scan_dirs}");
+            }
+        }
+        toml.push('\n');
 
         if has_web {
             let _ = writeln!(toml, "[[arch_lint.rules]]");
@@ -188,8 +249,13 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     // 2. Write AGENTS.md skeleton if missing
     let agents_path = root.join("AGENTS.md");
     if !agents_path.exists() {
+        let readme = if root.join("README.md").is_file() {
+            "- Setup and commands: [README.md](README.md).\n"
+        } else {
+            ""
+        };
         let skeleton = format!(
-            "# {project_name} — Agent Guide\n\n## Start Here\n\n- Start with [docs/CODEMAP.md](docs/CODEMAP.md) for modules, dependencies, routes, DB tables, and ADRs.\n- Setup and commands: [README.md](README.md).\n\n## Core Invariants\n\n- Avoid code duplication: check [docs/CODEMAP.md](docs/CODEMAP.md) and reuse existing helpers, UI primitives, and tokens before creating new ones.\n- Keep files focused (enforced by `[arch_lint.file_size]` in `.repokit.toml`).\n\n## Verification\n\n- Before committing: run `./scripts/repokit sync` (updates `docs/CODEMAP.md` and verifies `doc-lint` + `arch-lint`).\n"
+            "# {project_name} — Agent Guide\n\n## Start Here\n\n- Start with [docs/CODEMAP.md](docs/CODEMAP.md) for modules, dependencies, routes, DB tables, and ADRs.\n{readme}\n## Core Invariants\n\n- Avoid code duplication: check [docs/CODEMAP.md](docs/CODEMAP.md) and reuse existing helpers, UI primitives, and tokens before creating new ones.\n- Keep files focused (enforced by `[arch_lint.file_size]` in `.repokit.toml`).\n\n## Verification\n\n- Before committing: run `./scripts/repokit sync` (updates `docs/CODEMAP.md` and verifies `doc-lint` + `arch-lint`).\n"
         );
         write("AGENTS.md", &skeleton)?;
         println!("init: created AGENTS.md");
