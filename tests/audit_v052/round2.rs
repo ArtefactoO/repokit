@@ -283,6 +283,17 @@ fn smoke() { helper(); }
 "#,
     );
     succeeded(&repo.repokit(&["init"]));
+    let cfg_path = repo.0.join(".repokit.toml");
+    let cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cfg_text.contains("forbid_hardcoded_hosts = true"));
+    fs::write(
+        &cfg_path,
+        cfg_text.replace(
+            "forbid_hardcoded_dsn = true\n",
+            "forbid_hardcoded_dsn = true\nforbid_hardcoded_hosts = true\n",
+        ),
+    )
+    .unwrap();
     succeeded(&repo.repokit(&["check"]));
 
     let lib = repo.0.join("src/lib.rs");
@@ -438,4 +449,113 @@ fn namespace_package_importers_survive_child_module_deletion() {
         stdout(&repo.repokit(&["impact", "--base", "HEAD", "--brief"]))
             .contains("1 changed module(s), 2 downstream module(s)")
     );
+}
+
+#[test]
+fn round3_dynamic_port_keeps_static_host_and_dsn_checks() {
+    let repo = Repo::new("v052-r3-dynamic-port");
+    repo.file(
+        ".repokit.toml",
+        r#"[project]
+name = "dynport"
+[codemap]
+include_dirs = ["src"]
+[arch_lint.security]
+forbid_hardcoded_dsn = true
+forbid_hardcoded_hosts = true
+forbid_hardcoded_urls = true
+"#,
+    );
+    repo.file(
+        "src/db.go",
+        "package db\nimport \"fmt\"\nfunc DSN(port int) string { return fmt.Sprintf(\"postgres://10.0.0.1:%d/db\", port) }\n",
+    );
+    repo.file(
+        "src/client.py",
+        "def dsn(port):\n    return f\"postgresql://localhost:{port}/db\"\n",
+    );
+    repo.file(
+        "src/api.ts",
+        "export const endpoint = (port: number) => `https://api.example:${port}/data`;\nexport const dynamic = (host: string, port: number) => `https://${host}:${port}/data`;\n",
+    );
+    let arch = repo.repokit(&["arch-lint", "--format", "json"]);
+    assert!(!arch.status.success());
+    let output = report(&arch);
+    let issues = output["issues"].as_array().unwrap();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["file"] == "src/db.go" && i["rule"] == "hardcoded-dsn"),
+        "{output}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["file"] == "src/db.go" && i["rule"] == "hardcoded-host"),
+        "{output}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["file"] == "src/client.py" && i["rule"] == "hardcoded-dsn"),
+        "{output}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["file"] == "src/client.py" && i["rule"] == "hardcoded-host"),
+        "{output}"
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["file"] == "src/api.ts" && i["rule"] == "hardcoded-url"),
+        "{output}"
+    );
+    assert!(
+        !issues
+            .iter()
+            .any(|i| i["file"] == "src/api.ts" && i["line"] == 2),
+        "{output}"
+    );
+}
+
+#[test]
+fn round3_regular_python_package_wins_over_nested_namespace_dir() {
+    let repo = Repo::new("v052-r3-py-regular-pkg");
+    repo.file(
+        ".repokit.toml",
+        r#"[project]
+name = "pyreg"
+[codemap]
+include_dirs = ["pkg", "view"]
+[[arch_lint.rules]]
+name = "no-pkg"
+from = ["view/**"]
+forbid_imports = ["pkg"]
+reason = "view must not import root pkg"
+"#,
+    );
+    repo.file("pkg/__init__.py", "value = 1234\n");
+    repo.file("view/__init__.py", "");
+    repo.file("view/app.py", "import pkg\nprint(pkg.value)\n");
+    repo.file("view/pkg/aux/example.py", "other = 1\n");
+    repo.commit();
+
+    let arch = repo.repokit(&["arch-lint", "--format", "json"]);
+    assert!(!arch.status.success());
+    assert_eq!(report(&arch)["count"], 1);
+
+    let args = [
+        "impact",
+        "--base",
+        "HEAD",
+        "--affected",
+        "--affected-format",
+        "pytest",
+    ];
+    repo.file("pkg/__init__.py", "value = 777\n");
+    assert_eq!(stdout(&repo.repokit(&args)), "pkg\nview\n");
+    fs::remove_file(repo.0.join("pkg/__init__.py")).unwrap();
+    assert_eq!(stdout(&repo.repokit(&args)), "view\n");
 }

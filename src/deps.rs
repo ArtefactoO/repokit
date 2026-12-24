@@ -514,6 +514,10 @@ fn extract_py_imports(
             let dotted = name.trim_start_matches('.');
             let path = dotted.replace('.', "/");
             let level = name.len() - dotted.len();
+            let is_regular = |candidate: &str| {
+                files.contains(&format!("{candidate}/__init__.py"))
+                    || files.contains(&format!("{candidate}.py"))
+            };
             let matches = |candidate: &str| {
                 is_package(candidate) || files.contains(&format!("{candidate}.py"))
             };
@@ -526,11 +530,19 @@ fn extract_py_imports(
                         matches(&candidate).then_some(candidate)
                     })
             } else {
-                // Prefer the nearest ancestor import root, then an unambiguous repository suffix.
-                let local = Path::new(module_dir(file)).ancestors().find_map(|base| {
-                    let candidate = normalized_module(&base.join(&path));
-                    matches(&candidate).then_some(candidate)
-                });
+                // Prefer regular packages/modules over namespace dirs without __init__.py.
+                let local = Path::new(module_dir(file))
+                    .ancestors()
+                    .find_map(|base| {
+                        let candidate = normalized_module(&base.join(&path));
+                        is_regular(&candidate).then_some(candidate)
+                    })
+                    .or_else(|| {
+                        Path::new(module_dir(file)).ancestors().find_map(|base| {
+                            let candidate = normalized_module(&base.join(&path));
+                            matches(&candidate).then_some(candidate)
+                        })
+                    });
                 local.or_else(|| {
                     let suffix = format!("/{path}");
                     let py_suffix = format!("{suffix}.py");

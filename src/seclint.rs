@@ -553,7 +553,13 @@ fn url_host(host_port: &str) -> Option<&str> {
         }
         (host, port)
     };
-    (port.is_none_or(|port| port.parse::<u16>().is_ok())).then_some(host)
+    (port.is_none_or(is_valid_or_dynamic_port)).then_some(host)
+}
+
+fn is_valid_or_dynamic_port(port: &str) -> bool {
+    port.parse::<u16>().is_ok()
+        || (!port.is_empty() && port.bytes().all(|byte| byte == b'~'))
+        || port.starts_with('%')
 }
 
 fn is_local_host(host: &str) -> bool {

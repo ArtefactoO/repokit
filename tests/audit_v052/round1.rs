@@ -469,7 +469,6 @@ fn bootstrap_enables_valid_default_and_discovered_guards() {
                 "forbid_sql_concat",
                 "forbid_sql_without_ctx",
                 "forbid_hardcoded_dsn",
-                "forbid_hardcoded_hosts",
             ][..],
         ),
         (

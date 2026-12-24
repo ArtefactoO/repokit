@@ -178,7 +178,6 @@ forbid_secrets = true
 forbid_insecure_tls = true
 forbid_sql_concat = true
 forbid_hardcoded_dsn = true
-forbid_hardcoded_hosts = true
 "#,
         );
         if has_go {
