@@ -106,7 +106,6 @@ fn replace_entry(
         OFlags,
     };
     use rustix::io::Errno;
-    use std::io::Read;
 
     let name = path
         .file_name()
@@ -165,18 +164,11 @@ fn replace_entry(
             return Ok(());
         }
         mode()?;
+        let opened;
         if let WriteMode::IfMatches(expected) = write_mode {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let file = File::from(openat(&fd, name, flags, Mode::empty())?);
-            let mut current = Vec::new();
-            if !file.metadata()?.is_file() {
-                return Err(invalid("destination must be a regular file"));
-            }
-            file.take(expected.len() as u64 + 1)
-                .read_to_end(&mut current)?;
-            if current != expected {
-                return Err(io::Error::other("target changed before replacement"));
-            }
+            opened = File::from(openat(&fd, name, flags, Mode::empty())?);
+            verify_snapshot(&fd, name, &opened, expected)?;
         }
         renameat(&fd, temporary.as_str(), &fd, name)?;
         Ok(())
@@ -185,6 +177,48 @@ fn replace_entry(
         let _ = unlinkat(&fd, temporary.as_str(), AtFlags::empty());
     }
     result
+}
+
+#[cfg(unix)]
+fn verify_snapshot(
+    fd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    file: &File,
+    expected: &[u8],
+) -> io::Result<()> {
+    use rustix::fs::{fstat, statat, AtFlags, FileType};
+    use rustix::io::Errno;
+    use std::io::Read;
+
+    let changed = || io::Error::other("target changed before replacement");
+    let opened = fstat(file)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+        return Err(invalid("destination must be a regular file"));
+    }
+    let mut current = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut current)?;
+    if current != expected {
+        return Err(changed());
+    }
+
+    // POSIX renameat has no inode CAS. Recheck after reading to detect changes
+    // during the read without a lock, though rename still follows a separate syscall.
+    let latest = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(latest) => latest,
+        Err(Errno::NOENT) => return Err(changed()),
+        Err(err) => return Err(err.into()),
+    };
+    if FileType::from_raw_mode(latest.st_mode) != FileType::RegularFile
+        || latest.st_dev != opened.st_dev
+        || latest.st_ino != opened.st_ino
+        || latest.st_size != opened.st_size
+        || latest.st_mtime != opened.st_mtime
+        || latest.st_mtime_nsec != opened.st_mtime_nsec
+    {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -260,6 +294,34 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&target).unwrap(), manual);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn if_matches_rejects_replaced_target_with_old_descriptor_open() {
+        let root =
+            std::env::temp_dir().join(format!("repokit-atomic-match-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("CODEMAP.md");
+        let replacement = root.join("handwritten.md");
+        fs::write(&target, b"original").unwrap();
+        let opened = File::open(&target).unwrap();
+        let dir = File::open(&root).unwrap();
+
+        fs::write(&replacement, b"replaced").unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(opened.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(&replacement, &target).unwrap();
+
+        let error =
+            verify_snapshot(&dir, target.file_name().unwrap(), &opened, b"original").unwrap_err();
+        assert_eq!(error.to_string(), "target changed before replacement");
+        assert_eq!(fs::read(&target).unwrap(), b"replaced");
         fs::remove_dir_all(root).unwrap();
     }
 

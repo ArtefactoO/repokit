@@ -319,12 +319,23 @@ fn yaml_command(command: &str) -> Cow<'_, str> {
             }
         }
     }
-    Cow::Borrowed(
-        command
-            .strip_prefix('\'')
-            .and_then(|value| value.strip_suffix('\''))
-            .unwrap_or(command),
-    )
+    if let Some(mut rest) = command.strip_prefix('\'') {
+        let mut value = String::new();
+        while let Some((part, tail)) = rest.split_once('\'') {
+            value.push_str(part);
+            if let Some(next) = tail.strip_prefix('\'') {
+                value.push('\'');
+                rest = next;
+            } else {
+                let tail = tail.trim_start();
+                if tail.is_empty() || tail.starts_with('#') {
+                    return Cow::Owned(value);
+                }
+                break;
+            }
+        }
+    }
+    Cow::Borrowed(command)
 }
 
 fn shell_runs_check(command: &str) -> bool {
@@ -481,4 +492,17 @@ fn executable_wrapper(root: &Path) -> bool {
     }
     #[cfg(not(unix))]
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_quoted_ci_steps_keep_hashes_inside_the_command() {
+        let run = "      - run: './scripts/repokit --config ''#team.toml'' check' # team's config";
+        assert!(workflow_runs_check(run, &["run:"]));
+        let echo = "      - run: 'echo ''#; repokit check''' # only an example";
+        assert!(!workflow_runs_check(echo, &["run:"]));
+    }
 }
