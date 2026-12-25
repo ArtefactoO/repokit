@@ -8,6 +8,7 @@ const HOOKS_PATH: &str = ".githooks";
 const HOOKS_KEY: &str = "core.hooksPath";
 
 const SHARED_PATH: &[&str] = &["--local", "--includes", "--null", "--get"];
+const EFFECTIVE_PATH: &[&str] = &["--null", "--get"];
 
 fn config_value(root: &Path, options: &[&str], key: &str) -> Result<Option<Vec<u8>>, String> {
     let mut git = std::process::Command::new("git");
@@ -64,12 +65,14 @@ fn protect_shared_paths(root: &Path) -> Result<(), String> {
                 ))
             }
         }
-        let value = config_value_from(git_at_checkout(checkout), SHARED_PATH, HOOKS_KEY)?;
-        if value.as_deref().is_some_and(|path| path != b".githooks\0") {
-            return Err(format!(
-                "core.hooksPath already points elsewhere in worktree {}; use --force to replace it",
-                checkout.display()
-            ));
+        for options in [SHARED_PATH, EFFECTIVE_PATH] {
+            let value = config_value_from(git_at_checkout(checkout), options, HOOKS_KEY)?;
+            if value.as_deref().is_some_and(|path| path != b".githooks\0") {
+                return Err(format!(
+                    "core.hooksPath already points elsewhere in worktree {}; use --force to replace it",
+                    checkout.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -176,6 +179,8 @@ pub fn install(root: &Path, config: Option<&str>, sync: bool, force: bool) -> Re
     });
     let command = if sync {
         "hook-pre-commit --sync"
+    } else if config.is_empty() {
+        "check"
     } else {
         "hook-pre-commit"
     };
@@ -208,7 +213,7 @@ exec "$repokit_bin"{config} {command}
         if let Some(config) = &mut worktree {
             config.apply(root, &["--unset-all", HOOKS_KEY])?;
         }
-        if config_value(root, &["--null", "--get"], HOOKS_KEY)?.as_deref() != Some(b".githooks\0") {
+        if config_value(root, EFFECTIVE_PATH, HOOKS_KEY)?.as_deref() != Some(b".githooks\0") {
             return Err("expected core.hooksPath to be .githooks in the current worktree".into());
         }
         write_executable_project(root, path, script.as_bytes(), mode)
