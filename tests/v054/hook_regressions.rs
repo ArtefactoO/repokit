@@ -497,6 +497,9 @@ fn plain_hook_works_with_a_wrapper_that_only_supports_check() {
 if [ "$#" -eq 1 ] && [ "$1" = check ]; then
     exec repokit check
 fi
+if [ "$#" -eq 3 ] && [ "$1" = --config ] && [ "$3" = check ]; then
+    exec repokit --config "$2" check
+fi
 echo "unrecognized subcommand '$1'" >&2
 exit 2
 "#,
@@ -596,4 +599,61 @@ fn install_protects_global_hooks_paths_in_other_worktrees() {
         failed(commit_main(), "CUSTOM");
         assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
     }
+}
+
+#[test]
+fn plain_hook_fails_when_root_config_missing_inside_parent_repo() {
+    let parent = Repo::new("v054-sparse-parent");
+    parent.file(
+        ".repokit.toml",
+        "[project]\nname = \"parent\"\n\n[codemap]\noutput = \"docs/PARENT.md\"\ninclude_dirs = [\"src\"]\n",
+    );
+    parent.file("src/parent.ts", "export const Parent = 1;\n");
+    succeeded(parent.repokit(&["sync"]));
+    parent.commit();
+    let parent_map = fs::read(parent.0.join("docs/PARENT.md")).unwrap();
+
+    let child_path = parent.0.join("child");
+    fs::create_dir_all(&child_path).unwrap();
+    let child = Repo(child_path);
+    child.git(&["init", "-q"]);
+    child.git(&["config", "user.name", "Test"]);
+    child.git(&["config", "user.email", "test@example.com"]);
+    child.file(
+        ".repokit.toml",
+        "[project]\nname = \"child\"\n\n[codemap]\noutput = \"docs/CHILD.md\"\ninclude_dirs = [\"src\"]\n\n[[arch_lint.rules]]\nname = \"forbidden\"\nfrom = [\"src/**\"]\nforbid_pattern = \"PROHIBITED\"\n",
+    );
+    child.file("src/app.ts", "export const Child = 1;\n");
+    succeeded(child.repokit(&["sync"]));
+    succeeded(child.repokit(&["install-hooks"]));
+    let head = child.commit();
+    let child_map = fs::read(child.0.join("docs/CHILD.md")).unwrap();
+
+    child.git(&[
+        "sparse-checkout",
+        "set",
+        "--no-cone",
+        "/src/",
+        "/docs/",
+        "/.githooks/",
+    ]);
+    assert!(!child.0.join(".repokit.toml").exists());
+    child.file(
+        "src/app.ts",
+        "export const ChildChanged = 2;\n// PROHIBITED\n",
+    );
+    child.git(&["add", "src/app.ts"]);
+    let index = child.git_output(&["ls-files", "--stage", "-z"]).stdout;
+
+    failed(commit(&child), ".repokit.toml not found");
+    assert_eq!(child.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        child.git_output(&["ls-files", "--stage", "-z"]).stdout,
+        index
+    );
+    assert_eq!(
+        fs::read(parent.0.join("docs/PARENT.md")).unwrap(),
+        parent_map
+    );
+    assert_eq!(fs::read(child.0.join("docs/CHILD.md")).unwrap(), child_map);
 }

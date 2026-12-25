@@ -177,12 +177,15 @@ pub fn install(root: &Path, config: Option<&str>, sync: bool, force: bool) -> Re
         let quoted = path.replace('\'', "'\\''");
         format!(" --config './{quoted}'")
     });
-    let command = if sync {
-        "hook-pre-commit --sync"
+    let (guard, command) = if sync {
+        ("", "hook-pre-commit --sync")
     } else if config.is_empty() {
-        "check"
+        (
+            "if [ ! -f \"$root/.repokit.toml\" ] || [ -L \"$root/.repokit.toml\" ]; then\n    echo \"repokit pre-commit: .repokit.toml not found in $root\" >&2\n    exit 1\nfi\n",
+            "--config \"$root/.repokit.toml\" check",
+        )
     } else {
-        "hook-pre-commit"
+        ("", "hook-pre-commit")
     };
 
     let script = format!(
@@ -197,7 +200,7 @@ elif ! repokit_bin=$(command -v repokit); then
     echo "repokit pre-commit: repokit not found in scripts/repokit or PATH" >&2
     exit 1
 fi
-exec "$repokit_bin"{config} {command}
+{guard}exec "$repokit_bin"{config} {command}
 "#
     );
     let mode = previous
