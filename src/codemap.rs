@@ -342,6 +342,25 @@ pub fn render_codemap(
     Ok(crate::seclint::redact(&out).into_owned())
 }
 
+pub enum Mode {
+    Check,
+    Sync,
+    Replace,
+}
+
+pub fn sync_destination(root: &Path, output: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = crate::atomicfile::project_path(root, Path::new(output))
+        .map_err(|err| format!("failed to write {output}: {err}"))?;
+    match fs::read(&path) {
+        Ok(content) if std::str::from_utf8(&content).is_ok_and(is_generated) => Ok(Some(content)),
+        Ok(_) => Err(format!(
+            "preserved existing handwritten {output}; run `repokit codemap` to replace it"
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read {}: {err}", path.display())),
+    }
+}
+
 pub fn run_codemap(
     root: &Path,
     cfg: &Config,
@@ -350,7 +369,8 @@ pub fn run_codemap(
     output_override: Option<&str>,
     check: bool,
 ) -> Result<(), String> {
-    match codemap_status(root, cfg, index, deps, output_override, check)? {
+    let mode = if check { Mode::Check } else { Mode::Replace };
+    match codemap_status(root, cfg, index, deps, output_override, mode)? {
         Ok(status) => {
             println!("{status}");
             Ok(())
@@ -365,13 +385,13 @@ pub fn codemap_status(
     index: &RepoIndex,
     deps: &DepGraph,
     output_override: Option<&str>,
-    check: bool,
+    mode: Mode,
 ) -> Result<Result<String, crate::report::ReportIssue>, String> {
     let rendered = render_codemap(root, cfg, index, deps)?;
     let out_rel = output_override.unwrap_or(&cfg.codemap.output);
     let out_path = root.join(out_rel);
 
-    if check {
+    if matches!(mode, Mode::Check) {
         let existing = fs::read_to_string(&out_path).unwrap_or_default();
         if existing != rendered {
             return Ok(Err(crate::report::ReportIssue {
@@ -394,7 +414,17 @@ pub fn codemap_status(
             crate::gitignore::GitIgnore::invalidate(root);
         })
     } else {
-        crate::atomicfile::write_project(root, Path::new(out_rel), rendered.as_bytes(), None)
+        let existing = if matches!(mode, Mode::Sync) {
+            sync_destination(root, out_rel)?
+        } else {
+            None
+        };
+        crate::atomicfile::write_project(
+            root,
+            Path::new(out_rel),
+            rendered.as_bytes(),
+            existing.as_deref(),
+        )
     }
     .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     Ok(Ok(format!(

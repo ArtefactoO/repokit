@@ -33,6 +33,149 @@ fn init_then_stop_preserves_handwritten_map_and_updates_generated_map() {
 }
 
 #[test]
+fn sync_protects_handwritten_map_before_ratchet_and_refreshes_generated_map() {
+    let repo = Repo::new("round1-sync-map");
+    let config = format!(
+        "{PROJECT}[codemap]\ninclude_dirs=['src']\n[arch_lint.file_size]\nmax_lines=1\n[arch_lint.file_size.allow_max]\n'src/main.rs'=20\n"
+    );
+    repo.file(".repokit.toml", &config);
+    repo.file("src/main.rs", "pub fn example() {\n}\n");
+    let manual = "# Handwritten\r\n\r\nCustom project map.\r\n";
+    repo.file("docs/CODEMAP.md", manual);
+    let map = repo.0.join("docs/CODEMAP.md");
+    let cfg = repo.0.join(".repokit.toml");
+
+    for format in ["text", "json"] {
+        for ratchet in [false, true] {
+            let mut args = vec!["sync", "--format", format];
+            if ratchet {
+                args.push("--ratchet");
+            }
+            let result = repo.repokit(&args);
+            assert!(!result.status.success());
+            assert!(stderr(&result).contains("preserved existing handwritten"));
+            assert!(stderr(&result).contains("`repokit codemap`"));
+            assert_eq!(fs::read(&map).unwrap(), manual.as_bytes());
+            assert_eq!(fs::read(&cfg).unwrap(), config.as_bytes());
+        }
+    }
+
+    let audit = repo.repokit(&["audit"]);
+    succeeded(&audit);
+    assert!(stdout(&audit).contains("[TODO] docs/CODEMAP.md generated"));
+    assert!(stdout(&audit).contains("lacks the repokit marker"));
+
+    fs::remove_file(&map).unwrap();
+    succeeded(&repo.repokit(&["sync"]));
+    assert!(fs::read_to_string(&map).unwrap().contains("example"));
+    assert_eq!(fs::read(&cfg).unwrap(), config.as_bytes());
+
+    repo.file("src/main.rs", "pub fn updated() {\n}\n");
+    let result = repo.repokit(&["sync", "--format", "json", "--ratchet"]);
+    succeeded(&result);
+    assert_eq!(report(&result)["ok"], true);
+    assert!(fs::read_to_string(&map).unwrap().contains("updated"));
+    assert!(fs::read_to_string(&cfg)
+        .unwrap()
+        .contains("'src/main.rs'=2\n"));
+    assert!(stdout(&repo.repokit(&["audit"])).contains("[OK]   docs/CODEMAP.md generated"));
+}
+
+#[test]
+fn audit_recognizes_entrypoints_and_exact_allowed_module_paths() {
+    let repo = Repo::new("round1-audit-entrypoints");
+    repo.file(
+        ".repokit.toml",
+        &format!(
+            r"{PROJECT}[codemap]
+include_dirs = ['.']
+exclude_patterns = ['excluded/__main__.py']
+[audit]
+allow_orphan_modules = ['.\tools\importer\']
+"
+        ),
+    );
+    for (path, source) in [
+        ("pkg/entry/__main__.py", ""),
+        ("pkg/unused/__init__.py", ""),
+        ("pkg/excluded/__main__.py", ""),
+        ("pkg/excluded/helper.py", ""),
+        (
+            "go/entry/command.go",
+            "package /* comment */ main\nfunc main(/* empty */) {}",
+        ),
+        (
+            "go/wrong_package/main.go",
+            "package library\nfunc main() {}",
+        ),
+        (
+            "go/wrong_signature/main.go",
+            "package main\nfunc main(a int) {}",
+        ),
+        ("go/method/main.go", "package main\nfunc (a App) main() {}"),
+        ("go/comment/main.go", "package main\n// func main() {}"),
+        ("src/bin/one.rs", "fn main() {}"),
+        ("src/bin/two/main.rs", "fn main() {}"),
+        ("src/bin/two/helper/nested/main.rs", "fn main() {}"),
+        ("member/src/bin/one.rs", "fn main() {}"),
+        ("member/src/bin/two/main.rs", "fn main() {}"),
+        ("misc/unrelated/main.rs", "fn main() {}"),
+        ("misc/web/index.ts", "export const entry = 1;"),
+        ("tools/importer/lib.py", ""),
+        ("tools/importer/child/lib.py", ""),
+        ("tools/unused/lib.py", ""),
+    ] {
+        repo.file(path, source);
+    }
+    let audit = repo.repokit(&["audit"]);
+    succeeded(&audit);
+    let output = stdout(&audit);
+    let orphans = output
+        .lines()
+        .find_map(|line| line.split_once("review potentially unused modules: "))
+        .unwrap()
+        .1;
+    assert_eq!(
+        orphans,
+        "go/comment, go/method, go/wrong_package, go/wrong_signature, misc/unrelated, misc/web, pkg/excluded, pkg/unused, src/bin/two/helper/nested, tools/importer/child, tools/unused"
+    );
+}
+
+#[test]
+fn audit_checks_ci_commands_in_github_and_gitlab_workflows() {
+    let repo = Repo::new("round1-audit-ci");
+    repo.file(".repokit.toml", PROJECT);
+    let label = "CI runs repokit check";
+    let release = ".github/workflows/release.yml";
+    let github = |steps| {
+        repo.file(
+            release,
+            &format!("name: repokit check\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n{steps}"),
+        );
+    };
+    github(
+        "      - name: repokit check\n        run: tar -czf repokit-check.tar.gz repokit\n      - run: echo 'repokit check'\n      - run: |\n          # repokit check\n          echo archive # cargo run -- check\n",
+    );
+    repo.file(".github/workflows/example.txt", "- run: repokit check\n");
+    assert!(stdout(&repo.repokit(&["audit"])).contains(&format!("[TODO] {label}")));
+
+    for steps in [
+        "      - run: repokit check\n",
+        "      - run: |\n          ./scripts/repokit --config path/to/config.toml check\n",
+        "      - run: cargo run --locked -- check\n",
+    ] {
+        github(steps);
+        assert!(stdout(&repo.repokit(&["audit"])).contains(&format!("[OK]   {label}")));
+    }
+    fs::remove_file(repo.0.join(release)).unwrap();
+    repo.file(
+        ".gitlab-ci.yml",
+        "docs:\n  script:\n    - './scripts/repokit check'\n",
+    );
+    assert!(stdout(&repo.repokit(&["audit"])).contains(&format!("[OK]   {label}")));
+}
+
+#[test]
 fn config_with_parent_components_uses_the_same_scan_root() {
     let repo = Repo::new("round1-relative-config");
     let code = format!("{PROJECT}{GRAPH}[arch_lint.security]\n");

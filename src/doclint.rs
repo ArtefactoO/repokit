@@ -14,7 +14,7 @@ pub fn collect_doc_lint_issues(
     cfg: &Config,
     index: &RepoIndex,
 ) -> Result<(usize, Vec<ReportIssue>), String> {
-    let files = collect_doc_files(root, &cfg.doc_lint.include)?;
+    let files = collect_doc_files(root, &cfg.doc_lint.include, &cfg.doc_lint.exclude)?;
     let line_ref_re = Regex::new(
         r"[\w./-]+\.(?:go|rs|py|tsx|ts|jsx|js|sql|json|yaml|yml|toml|sh|md):(?:\d+)(?:-\d+)?",
     )
@@ -267,16 +267,25 @@ struct DocFile {
     names: Vec<String>,
 }
 
-fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, String> {
-    if patterns.is_empty() {
-        return Ok(Vec::new());
-    }
+fn doc_globs(patterns: &[String]) -> Result<globset::GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     for pat in patterns {
         let glob = Glob::new(pat).map_err(|e| format!("invalid doc_lint glob `{pat}`: {e}"))?;
         builder.add(glob);
     }
-    let set = builder.build().map_err(|e| e.to_string())?;
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn collect_doc_files(
+    root: &Path,
+    include: &[String],
+    exclude: &[String],
+) -> Result<Vec<DocFile>, String> {
+    let included = doc_globs(include)?;
+    let excluded = doc_globs(exclude)?;
+    if include.is_empty() {
+        return Ok(Vec::new());
+    }
 
     let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut matched = std::collections::BTreeMap::new();
@@ -290,7 +299,7 @@ fn collect_doc_files(root: &Path, patterns: &[String]) -> Result<Vec<DocFile>, S
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if set.is_match(&rel_str) {
+        if included.is_match(&rel_str) && !excluded.is_match(&rel_str) {
             let canonical = entry
                 .path()
                 .canonicalize()
@@ -456,6 +465,7 @@ mod tests {
             frontend: Default::default(),
             doc_lint: crate::config::DocLintConfig {
                 include: vec!["AGENTS.md".into()],
+                exclude: Vec::new(),
                 forbid_line_refs: true,
                 check_relative_links: true,
                 check_anchors: true,
@@ -464,6 +474,7 @@ mod tests {
                 max_domain_agents_lines: Some(5),
             },
             arch_lint: Default::default(),
+            audit: Default::default(),
             impact: Default::default(),
             doctor: Default::default(),
         };
@@ -482,7 +493,7 @@ mod tests {
         std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
         assert_eq!(
-            collect_doc_files(&root, &["CLAUDE.md".into()])
+            collect_doc_files(&root, &["CLAUDE.md".into()], &[])
                 .unwrap()
                 .into_iter()
                 .map(|doc| doc.preferred.1)
@@ -490,7 +501,7 @@ mod tests {
             vec![root.join("CLAUDE.md")]
         );
         assert_eq!(
-            collect_doc_files(&root, &["**/*.md".into()])
+            collect_doc_files(&root, &["**/*.md".into()], &[])
                 .unwrap()
                 .into_iter()
                 .map(|doc| doc.preferred.1)

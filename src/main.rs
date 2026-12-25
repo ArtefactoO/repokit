@@ -251,6 +251,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::Check(options) => run_checks(&root, &cfg, &options, true),
         Commands::Sync { options, ratchet } => {
+            codemap::sync_destination(&root, &cfg.codemap.output)?;
             if ratchet {
                 ratchet::run(&root, &cfg_path, &cfg, false, !options.report.legacy())?;
             }
@@ -346,10 +347,16 @@ fn run_checks(
     let deps = deps::build_dep_graph(root, &cfg.codemap, &index)?;
     let base = options.changed.base.as_deref();
     let command = if check { "check" } else { "sync" };
+    let mode = if check {
+        codemap::Mode::Check
+    } else {
+        codemap::Mode::Sync
+    };
+    let codemap = codemap::codemap_status(root, cfg, &index, &deps, None, mode);
     if !options.report.legacy() {
         let mut issues = Vec::new();
         let mut statuses = Vec::new();
-        match codemap::codemap_status(root, cfg, &index, &deps, None, check)? {
+        match codemap? {
             Ok(status) => statuses.push(status),
             Err(issue) => issues.push(issue),
         }
@@ -364,15 +371,14 @@ fn run_checks(
         issues.extend(arch);
         return options.report.emit(root, command, &issues, &statuses);
     }
-    let codemap = codemap::run_codemap(root, cfg, &index, &deps, None, check);
-    if !check && codemap.is_err() {
-        return codemap;
-    } else if let Err(error) = &codemap {
-        eprintln!("repokit: {}", seclint::redact(error));
-    }
     let mut failed = Vec::new();
-    if check && codemap.is_err() {
-        failed.push("codemap");
+    match codemap.and_then(|status| status.map_err(|issue| issue.detail)) {
+        Ok(status) => println!("{status}"),
+        Err(error) if !check => return Err(error),
+        Err(error) => {
+            eprintln!("repokit: {}", seclint::redact(&error));
+            failed.push("codemap");
+        }
     }
     if let Err(error) = doclint::run_doc_lint(root, cfg, &index) {
         eprintln!("repokit: {}", seclint::redact(&error));
