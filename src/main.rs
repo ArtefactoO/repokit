@@ -228,24 +228,23 @@ fn run(cli: Cli) -> Result<(), String> {
         let git_root = hook::worktree_root()?;
         let (project_root, cfg, explicit) =
             hook::pre_commit_config(&git_root, cli.config.as_deref())?;
-        if sync {
-            hook::map_path(&git_root, &project_root, &cfg.codemap.output)?;
-        }
+        hook::map_path(&git_root, &project_root, &cfg.codemap.output)?;
         return hook::install(&git_root, explicit.as_deref(), sync, force);
     }
 
     if let Commands::HookPreCommit { sync } = cli.command {
         let git_root = hook::worktree_root()?;
         let (project_root, cfg, _) = hook::pre_commit_config(&git_root, cli.config.as_deref())?;
-        let map = sync
-            .then(|| hook::map_path(&git_root, &project_root, &cfg.codemap.output))
-            .transpose()?;
+        let map = hook::map_path(&git_root, &project_root, &cfg.codemap.output)?;
+        if sync {
+            gitdiff::reject_case_collision(&git_root, &map)?;
+        }
         let options = CheckOptions {
             changed: ChangedBase { base: None },
             report: report::Options::default(),
         };
         let rendered = run_checks(&project_root, &cfg, &options, !sync, None)?;
-        if let Some(map) = map {
+        if sync {
             hook::stage_map(&git_root, &map, rendered.as_bytes())?;
         }
         return Ok(());

@@ -1,3 +1,7 @@
+mod install;
+
+pub use install::install;
+
 use crate::archlint::collect_arch_violations;
 use crate::codemap::render_codemap;
 use crate::doclint::collect_doc_lint_issues;
@@ -221,11 +225,12 @@ fn should_skip_for_input(input: &StopHookInput, format: HookFormat) -> bool {
 pub fn worktree_root() -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
     let root = crate::gitdiff::git(&cwd, &["rev-parse", "--show-toplevel"])?;
-    let root = std::str::from_utf8(root.strip_suffix(b"\n").unwrap_or(&root))
-        .map_err(|err| err.to_string())?;
-    Path::new(root)
-        .canonicalize()
-        .map_err(|err| err.to_string())
+    canonical_git_path(&root)
+}
+
+fn canonical_git_path(path: &[u8]) -> Result<PathBuf, String> {
+    let path = crate::gitdiff::git_path(path.strip_suffix(b"\n").unwrap_or(path))?;
+    path.canonicalize().map_err(|err| err.to_string())
 }
 
 pub fn pre_commit_config(
@@ -280,180 +285,82 @@ pub fn stage_map(root: &Path, path: &str, expected: &[u8]) -> Result<(), String>
 fn relative_project_path(root: &Path, path: &Path) -> Result<String, String> {
     let path = crate::atomicfile::project_path(root, path).map_err(|err| err.to_string())?;
     let relative = path.strip_prefix(root).map_err(|err| err.to_string())?;
-    relative
+    let relative: PathBuf = relative
+        .components()
+        .filter(|part| *part != std::path::Component::CurDir)
+        .collect();
+    let relative = relative
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .map(str::to_owned)
-        .ok_or_else(|| "path must be UTF-8 and free of control characters".into())
+        .ok_or("path must be UTF-8 and free of control characters")?;
+    verify_worktree(root, Path::new(&relative).parent().unwrap())?;
+    Ok(relative)
 }
 
-const HOOKS_PATH: &str = ".githooks";
-const HOOKS_KEY: &str = "core.hooksPath";
-
-fn config_value(root: &Path, options: &[&str], key: &str) -> Result<Option<Vec<u8>>, String> {
-    let result = std::process::Command::new("git")
-        .arg("config")
-        .args(options)
-        .arg(key)
-        .current_dir(root)
-        .output()
-        .map_err(|err| format!("cannot run git config: {err}"))?;
-    if result.status.success() {
-        Ok(Some(result.stdout))
-    } else if result.status.code() == Some(1) && result.stderr.is_empty() {
-        Ok(None)
-    } else {
-        Err(format!(
-            "cannot read {key}: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        ))
-    }
-}
-
-fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, String> {
-    let local = config_value(root, &["--local", "--null", "--get"], HOOKS_KEY)?;
-    let local_includes = config_value(
-        root,
-        &["--local", "--includes", "--null", "--get"],
-        HOOKS_KEY,
-    )?;
-    let effective = config_value(root, &["--show-scope", "--null", "--get"], HOOKS_KEY)?;
-    let (scope, value) = match effective.as_deref() {
-        Some(config) => {
-            let end = config
-                .iter()
-                .position(|byte| *byte == 0)
-                .ok_or("cannot read the scope of core.hooksPath")?;
-            (&config[..end], Some(&config[end + 1..]))
+fn verify_worktree(root: &Path, parent: &Path) -> Result<(), String> {
+    let mut directory = root.to_owned();
+    let mut nearest = root.to_owned();
+    for component in parent.components() {
+        directory.push(component);
+        match fs::symlink_metadata(directory.join(".git")) {
+            Ok(_) => {
+                return Err(format!(
+                    "{} belongs to a nested Git repository or worktree",
+                    directory.display()
+                ))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("cannot inspect {}: {err}", directory.display())),
         }
-        None => (&b""[..], None),
-    };
-    let worktree_config = config_value(
-        root,
-        &["--local", "--includes", "--bool", "--get"],
-        "extensions.worktreeConfig",
-    )?;
-    let mut worktree_override = None;
-    if worktree_config.as_deref() == Some(b"true\n") {
-        worktree_override = config_value(
-            root,
-            &["--worktree", "--includes", "--null", "--get"],
-            HOOKS_KEY,
-        )?;
+        match fs::symlink_metadata(&directory) {
+            Ok(info) if info.is_dir() => nearest.clone_from(&directory),
+            Ok(_) => {
+                return Err(format!(
+                    "{} is not an ordinary directory",
+                    directory.display()
+                ))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("cannot inspect {}: {err}", directory.display())),
+        }
     }
-    if !force
-        && [
-            local.as_deref(),
-            local_includes.as_deref(),
-            worktree_override.as_deref(),
-            value,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|path| path != b".githooks\0")
-    {
-        return Err("core.hooksPath already points elsewhere; use --force to replace it".into());
+    if let Some(first) = parent.iter().next() {
+        let pathspec = format!(":(icase,literal){}", first.to_string_lossy());
+        let index = crate::gitdiff::git(root, &["ls-files", "--stage", "-z", "--", &pathspec])?;
+        let folded = parent.to_string_lossy().to_lowercase();
+        let folded = Path::new(&folded);
+        for entry in index
+            .split(|byte| *byte == 0)
+            .filter(|entry| entry.starts_with(b"160000 "))
+        {
+            if let Some(path) = entry.splitn(2, |byte| *byte == b'\t').nth(1) {
+                let gitlink = crate::gitdiff::git_path(path)?;
+                let gitlink_folded = gitlink.to_string_lossy().to_lowercase();
+                if folded.starts_with(&gitlink_folded) {
+                    return Err(format!(
+                        "{} belongs to a Git submodule",
+                        root.join(gitlink).display()
+                    ));
+                }
+            }
+        }
     }
-    if scope == b"command" && value != Some(b".githooks\0") {
-        return Err("cannot replace core.hooksPath set by the Git command environment".into());
+    let top = crate::gitdiff::git_at_checkout(&nearest)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|err| {
+            format!(
+                "cannot verify Git worktree for {}: {err}",
+                nearest.display()
+            )
+        })?;
+    if !top.status.success() || canonical_git_path(&top.stdout)? != root {
+        return Err(format!(
+            "{} does not belong to the current Git worktree",
+            nearest.display()
+        ));
     }
-    if worktree_override
-        .as_deref()
-        .is_none_or(|path| path == b".githooks\0")
-    {
-        return Ok(false);
-    }
-    let direct = config_value(root, &["--worktree", "--null", "--get-all"], HOOKS_KEY)?;
-    let included = config_value(
-        root,
-        &["--worktree", "--includes", "--null", "--get-all"],
-        HOOKS_KEY,
-    )?;
-    if direct != included {
-        return Err("cannot replace core.hooksPath from an included worktree configuration".into());
-    }
-    Ok(true)
-}
-
-pub fn install(root: &Path, config: Option<&str>, sync: bool, force: bool) -> Result<(), String> {
-    use crate::atomicfile::{read_project, write_executable_project, WriteMode};
-    use crate::gitdiff::git;
-
-    let clear_override = needs_worktree_override_removal(root, force)?;
-    let path = Path::new(".githooks/pre-commit");
-    let previous = match read_project(root, path) {
-        Ok(content) => Some(content),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
-    };
-    const MARKER: &str = "# generated by repokit";
-    if !force
-        && previous.as_ref().is_some_and(|content| {
-            !content
-                .split(|byte| *byte == b'\n')
-                .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == MARKER.as_bytes())
-        })
-    {
-        return Err(
-            "handwritten .githooks/pre-commit already exists; use --force to replace it".into(),
-        );
-    }
-
-    let config = config.map_or_else(String::new, |path| {
-        let quoted = path.replace('\'', "'\\''");
-        format!(" --config './{quoted}'")
-    });
-    let command = if sync {
-        "hook-pre-commit --sync"
-    } else if config.is_empty() {
-        "check"
-    } else {
-        "hook-pre-commit"
-    };
-
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-{MARKER}
-root=$(git rev-parse --show-toplevel)
-cd "$root"
-if [ -x "$root/scripts/repokit" ]; then
-    repokit_bin="$root/scripts/repokit"
-elif ! repokit_bin=$(command -v repokit); then
-    echo "repokit pre-commit: repokit not found in scripts/repokit or PATH" >&2
-    exit 1
-fi
-exec "$repokit_bin"{config} {command}
-"#
-    );
-    let mode = previous
-        .as_deref()
-        .map_or(WriteMode::IfAbsent, WriteMode::IfMatches);
-    git(
-        root,
-        &["config", "--local", "--replace-all", HOOKS_KEY, HOOKS_PATH],
-    )?;
-    if config_value(
-        root,
-        &["--local", "--includes", "--null", "--get"],
-        HOOKS_KEY,
-    )?
-    .as_deref()
-        != Some(b".githooks\0")
-    {
-        return Err(
-            "shared core.hooksPath is still overridden by an included configuration".into(),
-        );
-    }
-    write_executable_project(root, path, script.as_bytes(), mode)
-        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
-    if clear_override {
-        git(root, &["config", "--worktree", "--unset-all", HOOKS_KEY])?;
-    }
-    if config_value(root, &["--null", "--get"], HOOKS_KEY)?.as_deref() != Some(b".githooks\0") {
-        return Err("expected core.hooksPath to be .githooks in the current worktree".into());
-    }
-    println!("install-hooks: installed {}", path.display());
     Ok(())
 }
 

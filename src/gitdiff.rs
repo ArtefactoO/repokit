@@ -23,6 +23,50 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+pub fn git_at_checkout(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(root);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_IMPLICIT_WORK_TREE",
+    ] {
+        git.env_remove(key);
+    }
+    git
+}
+
+pub fn git_path(bytes: &[u8]) -> Result<&Path, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(Path::new)
+            .map_err(|err| err.to_string())
+    }
+}
+
+pub fn reject_case_collision(root: &Path, path: &str) -> Result<(), String> {
+    let files = git(root, &["ls-files", "-z"])?;
+    let folded = path.to_lowercase();
+    for existing in files
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+    {
+        if existing != path && existing.to_lowercase() == folded {
+            return Err(format!(
+                "cannot stage {path}: it conflicts with tracked path {existing} by case; rename it with git mv"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn stage_blob(root: &Path, path: &str, contents: &[u8]) -> Result<(), String> {
     let list = git(
         root,
@@ -98,6 +142,7 @@ pub fn stage_blob(root: &Path, path: &str, contents: &[u8]) -> Result<(), String
         .map_err(|err| err.to_string())?
         .trim();
     let cacheinfo = format!("{},{object},{path}", mode.unwrap_or("100644"));
+    reject_case_collision(root, path)?;
     git(root, &["update-index", "--add", "--cacheinfo", &cacheinfo])?;
     Ok(())
 }

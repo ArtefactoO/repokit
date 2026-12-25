@@ -40,12 +40,7 @@ fn shared_hooks_path_from_include_is_protected_and_checked_after_force() {
         };
         fs::write(&shared_config, &shared).unwrap();
         repo.file(".git/common-settings", "[core]\n\thooksPath = .custom\n");
-        repo.file(".custom/pre-commit", "#!/bin/sh\necho CUSTOM >&2\nexit 1\n");
-        fs::set_permissions(
-            repo.0.join(".custom/pre-commit"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        custom_hook(&repo, ".custom/pre-commit");
         repo.file("src/main.ts", "export const After = 1;\n");
         repo.git(&["add", "src/main.ts"]);
 
@@ -76,6 +71,7 @@ fn shared_hooks_path_from_include_is_protected_and_checked_after_force() {
                 repo.git(&["config", "--local", "--includes", "--get", "core.hooksPath"]),
                 ".custom"
             );
+            assert_eq!(fs::read_to_string(&shared_config).unwrap(), shared);
             assert_eq!(fs::read(&override_file).unwrap(), before);
             assert!(!linked.0.join(".githooks").exists());
             failed(commit(&repo), "CUSTOM");
@@ -184,4 +180,308 @@ PATH="$REPOKIT_TEST_REAL_PATH" exec git "$@"
         repo.git(&["diff", "--name-only", &head, "HEAD"]),
         "docs/CODEMAP.md\nsrc/main.ts"
     );
+}
+
+fn custom_hook(repo: &Repo, path: &str) {
+    repo.file(path, "#!/bin/sh\necho CUSTOM >&2\nexit 1\n");
+    fs::set_permissions(repo.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn failed_hook_write_restores_default_and_custom_hooks_paths() {
+    for (name, force, hook) in [
+        ("default", false, ".git/hooks/pre-commit"),
+        ("custom", true, ".custom/pre-commit"),
+    ] {
+        let repo = Repo::new(&format!("v054-hook-unwritable-{name}"));
+        repo.file(".repokit.toml", CONFIG);
+        repo.commit();
+        if force {
+            repo.git(&["config", "--local", "core.hooksPath", ".custom"]);
+        }
+        custom_hook(&repo, hook);
+        repo.file("src/main.ts", "export const After = 1;\n");
+        repo.git(&["add", "src/main.ts"]);
+        failed(commit(&repo), "CUSTOM");
+
+        let config = repo.0.join(".git/config");
+        let before = fs::read(&config).unwrap();
+        let hooks = repo.0.join(".githooks");
+        fs::create_dir(&hooks).unwrap();
+        fs::set_permissions(&hooks, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut args = vec!["install-hooks"];
+        if force {
+            args.push("--force");
+        }
+        let result = repo.repokit(&args);
+        fs::set_permissions(&hooks, fs::Permissions::from_mode(0o755)).unwrap();
+
+        failed(result, "cannot write .githooks/pre-commit");
+        assert_eq!(fs::read(&config).unwrap(), before);
+        assert!(!hooks.join("pre-commit").exists());
+        failed(commit(&repo), "CUSTOM");
+    }
+}
+
+#[test]
+fn failed_hook_write_restores_shared_and_worktree_config_values() {
+    let repo = Repo::new("v054-hook-restore-shared");
+    let parent = Repo::new("v054-hook-restore-worktree");
+    let linked = linked_checkout(&repo, &parent, ".first");
+    linked.git(&["config", "--worktree", "--add", "core.hooksPath", ".custom"]);
+    repo.git(&["config", "--local", "--add", "core.hooksPath", ".earlier"]);
+    repo.git(&["config", "--local", "--add", "core.hooksPath", ".later"]);
+    custom_hook(&linked, ".custom/pre-commit");
+    let shared = repo.0.join(".git/config");
+    let worktree = worktree_config(&linked);
+    let shared_before = fs::read(&shared).unwrap();
+    let worktree_before = fs::read(&worktree).unwrap();
+    let lock = worktree.with_extension("worktree.lock");
+    fs::write(&lock, "busy").unwrap();
+    failed(
+        linked.repokit(&["install-hooks", "--force"]),
+        "could not lock config file",
+    );
+    assert_eq!(fs::read(&shared).unwrap(), shared_before);
+    assert_eq!(fs::read(&worktree).unwrap(), worktree_before);
+    assert!(!linked.0.join(".githooks").exists());
+    fs::remove_file(lock).unwrap();
+
+    let hooks = linked.0.join(".githooks");
+    fs::create_dir(&hooks).unwrap();
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o555)).unwrap();
+    let result = linked.repokit(&["install-hooks", "--force"]);
+    fs::set_permissions(&hooks, fs::Permissions::from_mode(0o755)).unwrap();
+    failed(result, "cannot write .githooks/pre-commit");
+    assert_eq!(fs::read(&shared).unwrap(), shared_before);
+    assert_eq!(fs::read(&worktree).unwrap(), worktree_before);
+    linked.file("src/main.ts", "export const After = 1;\n");
+    linked.git(&["add", "src/main.ts"]);
+    failed(commit(&linked), "CUSTOM");
+}
+
+#[test]
+fn late_include_rolls_back_a_new_shared_hooks_path() {
+    let repo = Repo::new("v054-hook-late-include");
+    repo.file(".repokit.toml", CONFIG);
+    repo.commit();
+    repo.git(&["config", "--local", "include.path", "common-settings"]);
+    repo.file(".git/common-settings", "[core]\nhooksPath = .custom\n");
+    let path = repo.0.join(".git/config");
+    let before = fs::read(&path).unwrap();
+
+    failed(
+        repo.repokit(&["install-hooks", "--force"]),
+        "shared core.hooksPath is still overridden",
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!repo
+        .git_output(&["config", "--local", "--get-all", "core.hooksPath"])
+        .status
+        .success());
+    assert!(!repo.0.join(".githooks").exists());
+}
+
+#[test]
+fn shared_hook_paths_are_checked_in_other_worktrees() {
+    for kind in ["onbranch", "gitdir"] {
+        let repo = Repo::new(&format!("v054-hook-{kind}"));
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let parent = Repo::new(&format!("v054-hook-{kind}-worktree"));
+        let linked = linked_checkout(&repo, &parent, ".githooks");
+        let condition = match kind {
+            "onbranch" => "onbranch:main".to_owned(),
+            _ => format!("gitdir:{}", repo.git(&["rev-parse", "--absolute-git-dir"])),
+        };
+        let shared_config = repo.0.join(".git/config");
+        let original = fs::read_to_string(&shared_config).unwrap();
+        let shared = format!("[includeIf {condition:?}]\npath = common-settings\n{original}");
+        fs::write(&shared_config, &shared).unwrap();
+        repo.file(".git/common-settings", "[core]\nhooksPath = .custom\n");
+        assert!(!linked
+            .git_output(&["config", "--local", "--includes", "--get", "core.hooksPath"])
+            .status
+            .success());
+        custom_hook(&repo, ".custom/pre-commit");
+        linked.file(".githooks/pre-commit", "# generated by repokit\n");
+        repo.file("src/main.ts", "export const After = 1;\n");
+        repo.git(&["add", "src/main.ts"]);
+        let override_path = worktree_config(&linked);
+        let before = fs::read(&override_path).unwrap();
+
+        failed(commit(&repo), "CUSTOM");
+        failed(
+            linked
+                .command(env!("CARGO_BIN_EXE_repokit"))
+                .current_dir(linked.0.join("src"))
+                .arg("install-hooks")
+                .output()
+                .unwrap(),
+            "core.hooksPath already points elsewhere in worktree",
+        );
+        assert_eq!(fs::read_to_string(&shared_config).unwrap(), shared);
+        assert_eq!(fs::read(&override_path).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(linked.0.join(".githooks/pre-commit")).unwrap(),
+            "# generated by repokit\n"
+        );
+        failed(commit(&repo), "CUSTOM");
+    }
+}
+
+#[test]
+fn installed_sync_hook_rejects_a_replacement_nested_worktree() {
+    let repo = Repo::new("v054-hook-replaced-project");
+    repo.file("src/app.ts", "export const Outer = 1;\n");
+    repo.file("ci.toml", &with_map(CONFIG, "docs/map.md"));
+    repo.commit();
+    repo.file("service/ci.toml", &with_map(CONFIG, "docs/map.md"));
+    let install = ["--config", "service/ci.toml", "install-hooks", "--sync"];
+    succeeded(repo.repokit(&install));
+
+    fs::remove_dir_all(repo.0.join("service")).unwrap();
+    repo.git(&["worktree", "add", "-qb", "separate", "service"]);
+    let nested = Repo(repo.0.join("service"));
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.file("src/app.ts", "export const OuterChanged = 1;\n");
+    repo.git(&["add", "src/app.ts"]);
+    let index = repo.git_output(&["ls-files", "--stage", "-z"]).stdout;
+    let hook = fs::read(repo.0.join(".githooks/pre-commit")).unwrap();
+
+    failed(
+        commit(&repo),
+        "belongs to a nested Git repository or worktree",
+    );
+    failed(
+        repo.repokit(&install),
+        "belongs to a nested Git repository or worktree",
+    );
+    assert_eq!(nested.git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        repo.git_output(&["ls-files", "--stage", "-z"]).stdout,
+        index
+    );
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(repo.0.join(".githooks/pre-commit")).unwrap(), hook);
+    assert!(!nested.0.join("docs/map.md").exists());
+}
+
+#[test]
+fn install_rejects_nested_git_config_and_map_directories() {
+    let repo = Repo::new("v054-hook-foreign-paths");
+    repo.file("service/ci.toml", &with_map(CONFIG, "docs/map.md"));
+    let nested = Repo(repo.0.join("service"));
+    nested.git(&["init", "-q"]);
+    nested.commit();
+    failed(
+        repo.repokit(&["--config", "service/ci.toml", "install-hooks", "--sync"]),
+        "invalid --config path",
+    );
+    repo.file(".repokit.toml", &with_map(CONFIG, "service/docs/map.md"));
+    for args in [vec!["install-hooks"], vec!["hook-pre-commit", "--sync"]] {
+        failed(repo.repokit(&args), "invalid codemap.output");
+    }
+    assert_eq!(nested.git(&["status", "--porcelain"]), "");
+    assert!(!repo.0.join(".githooks").exists());
+    assert!(!repo
+        .git_output(&["config", "--local", "--get", "core.hooksPath"])
+        .status
+        .success());
+}
+
+#[test]
+fn sync_hook_normalizes_safe_map_path_components() {
+    let repo = Repo::new("v054-hook-normalized-map");
+    repo.file(".repokit.toml", &with_map(CONFIG, "./docs//./map.md"));
+    repo.file("src/main.ts", "export const Before = 1;\n");
+    repo.commit();
+    succeeded(repo.repokit(&["install-hooks", "--sync"]));
+    repo.file("src/main.ts", "export const After = 1;\n");
+    repo.git(&["add", "src/main.ts"]);
+    succeeded(commit(&repo));
+    assert!(repo.git(&["show", "HEAD:docs/map.md"]).contains("After"));
+}
+
+#[test]
+fn sync_hook_refuses_case_collisions_until_git_mv_preserves_the_mode() {
+    let old = "docs/codemap.md";
+    let new = "docs/CODEMAP.md";
+    for (mode, permissions) in [("100644", 0o644), ("100755", 0o755)] {
+        let repo = Repo::new(&format!("v054-hook-case-{mode}"));
+        repo.git(&["config", "core.ignorecase", "true"]);
+        repo.file(".repokit.toml", &with_map(CONFIG, old));
+        repo.file("src/main.ts", "export const Before = 1;\n");
+        succeeded(repo.repokit(&["sync"]));
+        fs::set_permissions(repo.0.join(old), fs::Permissions::from_mode(permissions)).unwrap();
+        succeeded(repo.repokit(&["install-hooks", "--sync"]));
+        let head = repo.commit();
+        let old_map = fs::read(repo.0.join(old)).unwrap();
+
+        repo.file(".repokit.toml", &with_map(CONFIG, new));
+        repo.file("src/main.ts", "export const After = 1;\n");
+        repo.git(&["add", ".repokit.toml", "src/main.ts"]);
+        let index = repo.git_output(&["ls-files", "--stage", "-z"]).stdout;
+        failed(commit(&repo), "rename it with git mv");
+        assert_eq!(
+            repo.git_output(&["ls-files", "--stage", "-z"]).stdout,
+            index
+        );
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(repo.0.join(old)).unwrap(), old_map);
+
+        repo.git(&["mv", old, new]);
+        succeeded(commit(&repo));
+        let tree = repo.git(&["ls-tree", "-r", "HEAD", "--", "docs"]);
+        assert_eq!(tree.lines().count(), 1);
+        assert!(tree.starts_with(&format!("{mode} blob ")), "{tree}");
+        assert!(tree.ends_with(&format!("\t{new}")), "{tree}");
+
+        let parent = Repo::new(&format!("v054-hook-case-clone-{mode}"));
+        let clone = parent.0.join("clone");
+        repo.git(&["clone", "-q", "--no-local", ".", clone.to_str().unwrap()]);
+        let clone = Repo(clone);
+        assert_eq!(clone.git(&["status", "--porcelain"]), "");
+        succeeded(clone.repokit(&["check"]));
+    }
+}
+
+#[test]
+fn sync_hook_does_not_write_a_map_in_a_submodule() {
+    let source = Repo::new("v054-hook-submodule-source");
+    source.file("src/main.ts", "export const Foreign = 1;\n");
+    source.commit();
+
+    let repo = Repo::new("v054-hook-submodule-owner");
+    repo.file(".repokit.toml", CONFIG);
+    repo.file("src/main.ts", "export const Before = 1;\n");
+    succeeded(repo.repokit(&["install-hooks", "--sync"]));
+    repo.commit();
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        source.0.to_str().unwrap(),
+        "service",
+    ]);
+    repo.commit();
+    repo.file(".repokit.toml", &with_map(CONFIG, "service/docs/map.md"));
+    repo.git(&["add", ".repokit.toml"]);
+    let index = repo.git_output(&["ls-files", "--stage", "-z"]).stdout;
+
+    failed(commit(&repo), "invalid codemap.output");
+    assert_eq!(
+        repo.git_output(&["ls-files", "--stage", "-z"]).stdout,
+        index
+    );
+    assert!(!repo.0.join("service/docs/map.md").exists());
+    let submodule = Repo(repo.0.join("service"));
+    assert_eq!(submodule.git(&["status", "--porcelain"]), "");
+    repo.git(&["submodule", "deinit", "--", "service"]);
+    failed(commit(&repo), "belongs to a Git submodule");
+    assert_eq!(
+        repo.git_output(&["ls-files", "--stage", "-z"]).stdout,
+        index
+    );
+    assert!(!submodule.0.join("docs/map.md").exists());
 }
