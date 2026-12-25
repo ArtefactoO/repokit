@@ -225,24 +225,28 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     if let Commands::InstallHooks { sync, force } = cli.command {
-        let root = hook::worktree_root()?;
-        let (cfg, explicit) = hook::pre_commit_config(&root, cli.config.as_deref())?;
-        return hook::install(&root, &cfg.codemap.output, explicit.as_deref(), sync, force);
+        let git_root = hook::worktree_root()?;
+        let (project_root, cfg, explicit) =
+            hook::pre_commit_config(&git_root, cli.config.as_deref())?;
+        if sync {
+            hook::map_path(&git_root, &project_root, &cfg.codemap.output)?;
+        }
+        return hook::install(&git_root, explicit.as_deref(), sync, force);
     }
 
     if let Commands::HookPreCommit { sync } = cli.command {
-        let root = hook::worktree_root()?;
-        let (cfg, _) = hook::pre_commit_config(&root, cli.config.as_deref())?;
+        let git_root = hook::worktree_root()?;
+        let (project_root, cfg, _) = hook::pre_commit_config(&git_root, cli.config.as_deref())?;
         let map = sync
-            .then(|| hook::map_path(&root, &cfg.codemap.output))
+            .then(|| hook::map_path(&git_root, &project_root, &cfg.codemap.output))
             .transpose()?;
         let options = CheckOptions {
             changed: ChangedBase { base: None },
             report: report::Options::default(),
         };
-        run_checks(&root, &cfg, &options, !sync, None)?;
+        let rendered = run_checks(&project_root, &cfg, &options, !sync, None)?;
         if let Some(map) = map {
-            gitdiff::git(&root, &["--literal-pathspecs", "add", "--", &map])?;
+            hook::stage_map(&git_root, &map, rendered.as_bytes())?;
         }
         return Ok(());
     }
@@ -292,9 +296,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
-        Commands::Check { options, fix } => run_checks(&root, &cfg, &options, !fix, None),
+        Commands::Check { options, fix } => run_checks(&root, &cfg, &options, !fix, None).map(drop),
         Commands::Sync { options, ratchet } => {
-            run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path))
+            run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path)).map(drop)
         }
         Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check, false),
         Commands::MergeCodemap {
@@ -376,7 +380,7 @@ fn run_checks(
     options: &CheckOptions,
     check: bool,
     ratchet_path: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if check && options.report.is_text() {
         archlint::print_ratchet_hints(root, cfg.arch_lint.file_size.as_ref())?;
     }
@@ -404,10 +408,16 @@ fn run_checks(
     if !options.report.legacy() {
         let mut issues = Vec::new();
         let mut statuses = Vec::new();
-        match codemap? {
-            Ok(status) => statuses.push(status),
-            Err(issue) => issues.push(issue),
-        }
+        let rendered = match codemap? {
+            Ok(map) => {
+                statuses.push(map.status);
+                map.rendered
+            }
+            Err(issue) => {
+                issues.push(issue);
+                String::new()
+            }
+        };
         let (count, docs) = doclint::collect_doc_lint_issues(root, cfg, &index)?;
         statuses.push(format!(
             "doc-lint: {count} doc(s) checked (symbols indexed: {})",
@@ -417,17 +427,22 @@ fn run_checks(
         let arch = arch_issues(root, cfg, &deps, base)?;
         statuses.push(format!("arch-lint: {} violation(s)", arch.len()));
         issues.extend(arch);
-        return options.report.emit(root, command, &issues, &statuses);
+        options.report.emit(root, command, &issues, &statuses)?;
+        return Ok(rendered);
     }
     let mut failed = Vec::new();
-    match codemap.and_then(|status| status.map_err(|issue| issue.detail)) {
-        Ok(status) => println!("{status}"),
+    let rendered = match codemap.and_then(|status| status.map_err(|issue| issue.detail)) {
+        Ok(map) => {
+            println!("{}", map.status);
+            map.rendered
+        }
         Err(error) if !check => return Err(error),
         Err(error) => {
             eprintln!("repokit: {}", seclint::redact(&error));
             failed.push("codemap");
+            String::new()
         }
-    }
+    };
     if let Err(error) = doclint::run_doc_lint(root, cfg, &index) {
         eprintln!("repokit: {}", seclint::redact(&error));
         failed.push("doc-lint");
@@ -444,7 +459,7 @@ fn run_checks(
         failed.push("arch-lint");
     }
     if failed.is_empty() {
-        return Ok(());
+        return Ok(rendered);
     }
     Err(format!("{command} failed: {}", failed.join(", ")))
 }

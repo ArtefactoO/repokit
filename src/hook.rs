@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFormat {
@@ -218,7 +218,7 @@ fn should_skip_for_input(input: &StopHookInput, format: HookFormat) -> bool {
     }
 }
 
-pub fn worktree_root() -> Result<std::path::PathBuf, String> {
+pub fn worktree_root() -> Result<PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
     let root = crate::gitdiff::git(&cwd, &["rev-parse", "--show-toplevel"])?;
     let root = std::str::from_utf8(root.strip_suffix(b"\n").unwrap_or(&root))
@@ -231,9 +231,10 @@ pub fn worktree_root() -> Result<std::path::PathBuf, String> {
 pub fn pre_commit_config(
     root: &Path,
     config: Option<&Path>,
-) -> Result<(config::Config, Option<String>), String> {
+) -> Result<(PathBuf, config::Config, Option<String>), String> {
     let Some(config) = config else {
-        return config::load_config(&root.join(".repokit.toml")).map(|cfg| (cfg, None));
+        return config::load_config(&root.join(".repokit.toml"))
+            .map(|cfg| (root.to_owned(), cfg, None));
     };
     if config
         .components()
@@ -249,12 +250,31 @@ pub fn pre_commit_config(
     let raw = std::str::from_utf8(&contents).map_err(|err| err.to_string())?;
     let cfg =
         config::parse_config(raw).map_err(|err| format!("failed to parse {relative}: {err}"))?;
-    Ok((cfg, Some(relative)))
+    let path = root.join(&relative);
+    let project_root = path
+        .parent()
+        .expect("validated config has a parent")
+        .to_owned();
+    Ok((project_root, cfg, Some(relative)))
 }
 
-pub fn map_path(root: &Path, output: &str) -> Result<String, String> {
-    relative_project_path(root, Path::new(output))
+pub fn map_path(git_root: &Path, project_root: &Path, output: &str) -> Result<String, String> {
+    let path = crate::atomicfile::project_path(project_root, Path::new(output))
+        .map_err(|err| format!("invalid codemap.output: {err}"))?;
+    relative_project_path(git_root, &path)
+        .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
         .map_err(|err| format!("invalid codemap.output: {err}"))
+}
+
+pub fn stage_map(root: &Path, path: &str, expected: &[u8]) -> Result<(), String> {
+    let current = crate::atomicfile::read_project(root, Path::new(path))
+        .map_err(|err| format!("cannot verify generated map {path}: {err}"))?;
+    if current != expected {
+        return Err(format!(
+            "generated map {path} changed during checks; preserved the working copy and index"
+        ));
+    }
+    crate::gitdiff::stage_blob(root, path, expected)
 }
 
 fn relative_project_path(root: &Path, path: &Path) -> Result<String, String> {
@@ -292,6 +312,11 @@ fn config_value(root: &Path, options: &[&str], key: &str) -> Result<Option<Vec<u
 
 fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, String> {
     let local = config_value(root, &["--local", "--null", "--get"], HOOKS_KEY)?;
+    let local_includes = config_value(
+        root,
+        &["--local", "--includes", "--null", "--get"],
+        HOOKS_KEY,
+    )?;
     let effective = config_value(root, &["--show-scope", "--null", "--get"], HOOKS_KEY)?;
     let (scope, value) = match effective.as_deref() {
         Some(config) => {
@@ -305,7 +330,7 @@ fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, Str
     };
     let worktree_config = config_value(
         root,
-        &["--local", "--bool", "--get"],
+        &["--local", "--includes", "--bool", "--get"],
         "extensions.worktreeConfig",
     )?;
     let mut worktree_override = None;
@@ -317,11 +342,15 @@ fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, Str
         )?;
     }
     if !force
-        && (local.as_deref().is_some_and(|path| path != b".githooks\0")
-            || value.is_some_and(|path| path != b".githooks\0")
-            || worktree_override
-                .as_deref()
-                .is_some_and(|path| path != b".githooks\0"))
+        && [
+            local.as_deref(),
+            local_includes.as_deref(),
+            worktree_override.as_deref(),
+            value,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|path| path != b".githooks\0")
     {
         return Err("core.hooksPath already points elsewhere; use --force to replace it".into());
     }
@@ -346,13 +375,7 @@ fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, Str
     Ok(true)
 }
 
-pub fn install(
-    root: &Path,
-    output: &str,
-    config: Option<&str>,
-    sync: bool,
-    force: bool,
-) -> Result<(), String> {
+pub fn install(root: &Path, config: Option<&str>, sync: bool, force: bool) -> Result<(), String> {
     use crate::atomicfile::{read_project, write_executable_project, WriteMode};
     use crate::gitdiff::git;
 
@@ -376,9 +399,6 @@ pub fn install(
         );
     }
 
-    if sync {
-        map_path(root, output)?;
-    }
     let config = config.map_or_else(String::new, |path| {
         let quoted = path.replace('\'', "'\\''");
         format!(" --config './{quoted}'")
@@ -409,23 +429,29 @@ exec "$repokit_bin"{config} {command}
     let mode = previous
         .as_deref()
         .map_or(WriteMode::IfAbsent, WriteMode::IfMatches);
-    if clear_override {
-        git(root, &["config", "--worktree", "--unset-all", HOOKS_KEY])?;
-    }
-    write_executable_project(root, path, script.as_bytes(), mode)
-        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     git(
         root,
         &["config", "--local", "--replace-all", HOOKS_KEY, HOOKS_PATH],
     )?;
-    if config_value(root, &["--local", "--null", "--get"], HOOKS_KEY)?.as_deref()
+    if config_value(
+        root,
+        &["--local", "--includes", "--null", "--get"],
+        HOOKS_KEY,
+    )?
+    .as_deref()
         != Some(b".githooks\0")
-        || config_value(root, &["--null", "--get"], HOOKS_KEY)?.as_deref() != Some(b".githooks\0")
     {
         return Err(
-            "expected core.hooksPath to be .githooks in the shared config and current worktree"
-                .into(),
+            "shared core.hooksPath is still overridden by an included configuration".into(),
         );
+    }
+    write_executable_project(root, path, script.as_bytes(), mode)
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+    if clear_override {
+        git(root, &["config", "--worktree", "--unset-all", HOOKS_KEY])?;
+    }
+    if config_value(root, &["--null", "--get"], HOOKS_KEY)?.as_deref() != Some(b".githooks\0") {
+        return Err("expected core.hooksPath to be .githooks in the current worktree".into());
     }
     println!("install-hooks: installed {}", path.display());
     Ok(())

@@ -411,34 +411,53 @@ fn sync_hook_stages_current_output_after_config_change() {
 #[test]
 fn pre_commit_uses_explicit_config_in_check_and_sync_modes() {
     let repo = Repo::new("v054-hook-explicit-config");
-    let explicit = "ci/ci's config.toml";
-    repo.file(".repokit.toml", &with_map(CONFIG, "docs/default.md"));
+    let explicit = "service/ci's config.toml";
+    let config = with_map(CONFIG, "docs/map.md");
+    repo.file(".repokit.toml", &config);
+    repo.file(explicit, &config.replace("PROHIBITED", "SERVICE_ONLY"));
+    repo.file("src/app.ts", "export const Root = 1;\n");
+    repo.file("service/src/app.ts", "export const Service = 1;\n");
+    succeeded(repo.repokit(&["sync"]));
+    succeeded(repo.repokit(&["--config", explicit, "sync"]));
+    let root_map = fs::read(repo.0.join("docs/map.md")).unwrap();
+    let base = repo.commit();
+
+    // The exported symbols stay identical, so the service rule must block the commit.
     repo.file(
-        explicit,
-        &with_map(&CONFIG.replace("PROHIBITED", "CI_ONLY"), "docs/ci.md"),
+        "service/src/app.ts",
+        "// SERVICE_ONLY\nexport const Service = 1;\n",
     );
-    repo.file("src/main.ts", "export const initial = 1;\n");
-    succeeded(repo.repokit(&["install-hooks", "--config", explicit, "--sync"]));
-    repo.git(&["add", "-A"]);
-    succeeded(commit(&repo));
-    assert!(repo.git(&["show", "HEAD:docs/ci.md"]).contains("initial"));
-    assert!(!repo.0.join("docs/default.md").exists());
+    repo.git(&["add", "--", "service/src/app.ts"]);
+    failed(
+        repo.repokit(&["--config", explicit, "check"]),
+        "forbidden pattern `SERVICE_ONLY`",
+    );
+    for mode in [vec![], vec!["--sync"]] {
+        let args = ["--config", explicit, "install-hooks"]
+            .into_iter()
+            .chain(mode)
+            .collect::<Vec<_>>();
+        succeeded(repo.repokit(&args));
+        failed(commit(&repo), "forbidden pattern `SERVICE_ONLY`");
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]), base);
+        assert_eq!(
+            repo.git(&["diff", "--cached", "--name-only"]),
+            "service/src/app.ts"
+        );
+    }
 
-    // The exported symbols stay identical, so only the explicit rule can block this commit.
-    repo.file("src/main.ts", "// CI_ONLY\nexport const initial = 1;\n");
-    repo.git(&["add", "--", "src/main.ts"]);
-    failed(commit(&repo), "forbidden pattern `CI_ONLY`");
+    repo.file("service/src/app.ts", "export const ServiceChanged = 1;\n");
+    repo.git(&["add", "--", "service/src/app.ts"]);
+    succeeded(commit(&repo));
     assert_eq!(
-        repo.git(&["diff", "--cached", "--name-only"]),
-        "src/main.ts"
+        repo.git(&["diff", "--name-only", &base, "HEAD"]),
+        "service/docs/map.md\nservice/src/app.ts"
     );
-
-    succeeded(repo.repokit(&["--config", explicit, "install-hooks"]));
-    failed(commit(&repo), "forbidden pattern `CI_ONLY`");
-    repo.file("src/main.ts", "// PROHIBITED\nexport const initial = 1;\n");
-    repo.git(&["add", "--", "src/main.ts"]);
-    succeeded(commit(&repo));
-    assert!(!repo.0.join("docs/default.md").exists());
+    assert!(repo
+        .git(&["show", "HEAD:service/docs/map.md"])
+        .contains("ServiceChanged"));
+    assert_eq!(fs::read(repo.0.join("docs/map.md")).unwrap(), root_map);
+    succeeded(repo.repokit(&["--config", explicit, "check"]));
 }
 
 #[cfg(unix)]
@@ -475,3 +494,7 @@ fn install_hooks_validates_explicit_config_inside_worktree() {
             .success());
     }
 }
+
+#[cfg(unix)]
+#[path = "hook_regressions.rs"]
+mod regressions;
