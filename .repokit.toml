@@ -1,0 +1,29 @@
+[project]
+name = "repokit"
+
+[codemap]
+include_dirs = ["src"]
+
+[doc_lint]
+include = ["README.md", "AGENTS.md", "docs/**/*.md"]
+max_agents_lines = 80
+
+[arch_lint.file_size]
+max_lines = 600
+strict_ratchet = true
+
+[arch_lint.file_size.allow_max]
+"src/deps.rs" = 801
+"src/indexer.rs" = 785
+"src/openapidiff.rs" = 1040
+"src/seclint.rs" = 1264
+
+[arch_lint.security]
+forbid_secrets = true
+
+[arch_lint.duplicates]
+min_lines = 25
+similarity = 1.0
+
+[arch_lint.comments]
+forbid_banners = true

@@ -93,7 +93,7 @@ enum Commands {
     Sync {
         #[command(flatten)]
         options: CheckOptions,
-        /// Tighten per-file size allowances before regenerating CODEMAP.md
+        /// Tighten per-file size allowances after writing CODEMAP.md
         #[arg(long)]
         ratchet: bool,
     },
@@ -249,17 +249,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
-        Commands::Check(options) => run_checks(&root, &cfg, &options, true),
+        Commands::Check(options) => run_checks(&root, &cfg, &options, true, None),
         Commands::Sync { options, ratchet } => {
-            if ratchet {
-                ratchet::run(&root, &cfg_path, &cfg, false, !options.report.legacy())?;
-            }
-            let cfg = if ratchet {
-                config::load_config(&cfg_path)?
-            } else {
-                cfg
-            };
-            run_checks(&root, &cfg, &options, false)
+            run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path))
         }
         Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check, false),
         Commands::MergeCodemap {
@@ -338,6 +330,7 @@ fn run_checks(
     cfg: &config::Config,
     options: &CheckOptions,
     check: bool,
+    ratchet_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
     if check && options.report.is_text() {
         archlint::print_ratchet_hints(root, cfg.arch_lint.file_size.as_ref())?;
@@ -346,10 +339,27 @@ fn run_checks(
     let deps = deps::build_dep_graph(root, &cfg.codemap, &index)?;
     let base = options.changed.base.as_deref();
     let command = if check { "check" } else { "sync" };
+    let mode = if check {
+        codemap::Mode::Check
+    } else {
+        codemap::Mode::Sync
+    };
+    let codemap = codemap::codemap_status(root, cfg, &index, &deps, None, mode);
+    let ratcheted;
+    let cfg = if let Some(path) = ratchet_path {
+        if let Err(error) = codemap {
+            return Err(error);
+        }
+        ratchet::run(root, path, cfg, false, !options.report.legacy())?;
+        ratcheted = config::load_config(path)?;
+        &ratcheted
+    } else {
+        cfg
+    };
     if !options.report.legacy() {
         let mut issues = Vec::new();
         let mut statuses = Vec::new();
-        match codemap::codemap_status(root, cfg, &index, &deps, None, check)? {
+        match codemap? {
             Ok(status) => statuses.push(status),
             Err(issue) => issues.push(issue),
         }
@@ -364,15 +374,14 @@ fn run_checks(
         issues.extend(arch);
         return options.report.emit(root, command, &issues, &statuses);
     }
-    let codemap = codemap::run_codemap(root, cfg, &index, &deps, None, check);
-    if !check && codemap.is_err() {
-        return codemap;
-    } else if let Err(error) = &codemap {
-        eprintln!("repokit: {}", seclint::redact(error));
-    }
     let mut failed = Vec::new();
-    if check && codemap.is_err() {
-        failed.push("codemap");
+    match codemap.and_then(|status| status.map_err(|issue| issue.detail)) {
+        Ok(status) => println!("{status}"),
+        Err(error) if !check => return Err(error),
+        Err(error) => {
+            eprintln!("repokit: {}", seclint::redact(&error));
+            failed.push("codemap");
+        }
     }
     if let Err(error) = doclint::run_doc_lint(root, cfg, &index) {
         eprintln!("repokit: {}", seclint::redact(&error));

@@ -3,7 +3,7 @@
 set -eu
 
 REPOKIT_REPO="${REPOKIT_REPO:-ArtefactoO/repokit}"
-REPOKIT_VERSION="${REPOKIT_VERSION:-v0.5.2}"
+REPOKIT_VERSION="${REPOKIT_VERSION:-v0.5.3}"
 case "$REPOKIT_VERSION" in
   *[!A-Za-z0-9.-]*) echo "repokit wrapper: invalid REPOKIT_VERSION" >&2; exit 1 ;;
 esac

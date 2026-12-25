@@ -8,7 +8,7 @@ The `scripts/repokit` wrapper downloads the pinned binary for your OS and archit
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/main/wrapper/repokit -o scripts/repokit
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.3/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
 ./scripts/repokit init
 ./scripts/repokit audit
@@ -23,7 +23,7 @@ chmod +x scripts/repokit
 |---|---|
 | `repokit codemap [--check]` | Generate or verify CODEMAP.md. |
 | `repokit check [--base <ref>]` | Verify CODEMAP.md and run doc-lint and arch-lint in read-only mode. |
-| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances first. |
+| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances after writing the map. |
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
 | `repokit arch-lint [--base <ref>]` | Run the configured architectural checks. |
 | `repokit ratchet [--check]` | Tighten file-size allowances. With `--check`, report possible reductions and exit nonzero without writing. |
@@ -48,13 +48,15 @@ Reports written with `--report-out` can use an explicit absolute path and create
 
 Unrecognized keys in `.repokit.toml`, including nested settings, are configuration errors.
 
-**CODEMAP.md.** The map includes modules and symbols, imports, configured frontend routes and API consumers, OpenAPI or Go routes, SQL tables, environment variable names, package scripts and ADRs. `codemap.strip_dead_doc_refs` defaults to `true` and removes missing docs, contract and ADR references from extracted module summaries. Explicit `codemap.module_notes` appear as written.
+**CODEMAP.md.** The map includes modules and symbols, imports, configured frontend routes and API consumers, OpenAPI or Go routes, SQL tables, environment variable names, package scripts and ADRs. `codemap.strip_dead_doc_refs` defaults to `true` and removes missing docs, contract and ADR references from extracted module summaries. Explicit `codemap.module_notes` appear as written. If the destination contains a handwritten map, `sync` stops before writing the map or changing file-size allowances. Run `repokit codemap` to replace it explicitly.
 
-**Documentation.** `doc-lint` checks links and backtick paths, verifies front-matter `anchors` against the source index and enforces `AGENTS.md` line budgets. Use `<!-- ref-line-ok -->` for an intentional file-and-line reference. Included file symlinks are checked once per canonical target. Directory symlinks are skipped.
+**Documentation.** `doc-lint` checks links and backtick paths, verifies front-matter `anchors` against the source index and enforces `AGENTS.md` line budgets. Use `<!-- ref-line-ok -->` for an intentional file-and-line reference. Included file symlinks are checked once per canonical target. Directory symlinks are skipped. Set `doc_lint.exclude = ["docs/adr/**"]` to skip matching paths from `doc_lint.include`. Globs match repository-relative paths before file symlinks are grouped.
+
+**Audit.** Set `audit.allow_orphan_modules = ["tools/importer"]` to omit selected directories from the orphan-module recommendation. Entries match exact normalized paths from the repository root and must omit parent traversal. Cycle and impact analysis still includes those modules.
 
 **Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
 
-**Comments.** `[arch_lint.comments]` supports `max_block_lines`, `forbid_banners`, `check_doc_refs`, `require_inline_tags` and `forbid_commented_code`. Reference checks cover paths such as `docs/setup.md`, `contracts/device.yaml`, shorthand such as `docs/05 §11`, and `ADR-0005` when `codemap.adrs_dir` is set. Checks cover standalone line comments and C-style blocks in supported languages. Documentation blocks are exempt from inline tags and the commented-code heuristic. Use `comment-ok` or `arch-ok` to exempt a block.
+**Comments.** `[arch_lint.comments]` supports `max_block_lines`, `forbid_banners`, `check_doc_refs`, `require_inline_tags` and `forbid_commented_code`. Reference checks cover paths such as `docs/CODEMAP.md`, `contracts/device.yaml`, shorthand such as `docs/05 §11`, and `ADR-0005` when `codemap.adrs_dir` is set. Checks cover standalone line comments and C-style blocks in supported languages. Documentation blocks are exempt from inline tags and the commented-code heuristic. Use `comment-ok` or `arch-ok` to exempt a block.
 
 **File sizes.** `[arch_lint.file_size.allow_max]` tracks per-file ceilings above `max_lines`. `strict_ratchet` defaults to `true` and reports obsolete allowances when files reach the common budget. An allowance that can shrink by 20 lines or more gets an informational message. `ratchet` removes allowances for deleted or under-budget files and tightens the remaining ceilings in that table, preserving TOML comments.
 

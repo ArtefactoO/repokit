@@ -176,8 +176,13 @@ mod tests {
         run_git(&dir, &["init"]);
         fs::write(dir.join("sample.ts"), "export const demo = 1;").unwrap();
         assert!(!GitIgnore::for_root(&dir).is_ignored("sample.ts"));
-        crate::atomicfile::write_project(&dir, Path::new(".gitignore"), b"sample.ts\n", None)
-            .unwrap();
+        crate::atomicfile::write_project(
+            &dir,
+            Path::new(".gitignore"),
+            b"sample.ts\n",
+            crate::atomicfile::WriteMode::Unconditional,
+        )
+        .unwrap();
         assert!(GitIgnore::for_root(&dir).is_ignored("sample.ts"));
         GitIgnore::invalidate(&dir);
         fs::remove_dir_all(&dir).unwrap();

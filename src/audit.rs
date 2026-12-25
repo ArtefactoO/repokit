@@ -1,7 +1,8 @@
 use crate::config::Config;
 use crate::deps::DepGraph;
 use crate::indexer::RepoIndex;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -52,10 +53,28 @@ pub fn run_audit(
     );
 
     let codemap_path = root.join(&cfg.codemap.output);
+    let map = fs::metadata(&codemap_path).and_then(|meta| {
+        if meta.is_file() {
+            fs::read_to_string(&codemap_path)
+        } else {
+            Err(std::io::Error::other("expected a regular file"))
+        }
+    });
+    let (generated, hint) = match map {
+        Ok(map) if crate::codemap::is_generated(&map) => (true, String::new()),
+        Ok(_) => (
+            false,
+            "existing map lacks the repokit marker; run `repokit codemap` to replace it".into(),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (false, "run `repokit sync`".into())
+        }
+        Err(err) => (false, format!("cannot read {}: {err}", cfg.codemap.output)),
+    };
     check(
-        codemap_path.is_file(),
+        generated,
         &format!("{} generated", cfg.codemap.output),
-        "run `repokit sync`",
+        &hint,
     );
 
     if agents_exists {
@@ -157,9 +176,27 @@ pub fn run_audit(
     );
 
     // 5. Non-blocking orphan module check (modules with 0 incoming imports, excluding entrypoints)
+    let mut allowed = BTreeSet::new();
+    for entry in &cfg.audit.allow_orphan_modules {
+        let path = entry.replace('\\', "/");
+        let path = Path::new(&path);
+        if path.components().any(|component| {
+            !matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(format!(
+                "audit.allow_orphan_modules entry `{entry}` must be a repository-relative path without parent traversal"
+            ));
+        }
+        let path = crate::deps::normalize_path(path);
+        allowed.insert(crate::gitdiff::normalized_path(&path.to_string_lossy()));
+    }
     let mut orphan_modules = Vec::new();
-    for dir in index.modules.keys() {
-        let is_entrypoint = dir == "."
+    for (dir, module) in &index.modules {
+        let is_entrypoint = module.is_entrypoint
+            || dir == "."
             || dir.starts_with("cmd/")
             || dir == "cmd"
             || dir == "e2e"
@@ -172,7 +209,7 @@ pub fn run_audit(
             || dir.ends_with("/routes")
             || dir.ends_with("/pages")
             || dir.ends_with("/app");
-        if is_entrypoint {
+        if is_entrypoint || allowed.contains(dir) {
             continue;
         }
         let has_incoming = deps.reverse_deps.get(dir).is_some_and(|s| !s.is_empty());
@@ -213,22 +250,123 @@ pub fn run_audit(
 }
 
 fn ci_mentions_repokit(root: &Path) -> bool {
-    let wf_dir = root.join(".github/workflows");
-    if let Ok(entries) = fs::read_dir(&wf_dir) {
-        for e in entries.flatten() {
-            if let Ok(txt) = fs::read_to_string(e.path()) {
-                if txt.contains("repokit") {
-                    return true;
-                }
+    let github_workflows = fs::read_dir(root.join(".github/workflows"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("yml" | "yaml")
+            )
+        });
+    github_workflows
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .any(|yaml| workflow_runs_check(&yaml, &["run:"]))
+        || fs::read_to_string(root.join(".gitlab-ci.yml")).is_ok_and(|yaml| {
+            workflow_runs_check(&yaml, &["script:", "before_script:", "after_script:"])
+        })
+}
+
+fn workflow_runs_check(yaml: &str, keys: &[&str]) -> bool {
+    let mut block = String::new();
+    let mut block_indent = None;
+    for raw in yaml.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let indent = raw.len() - raw.trim_start().len();
+        let value = line.strip_prefix("- ").unwrap_or(line);
+        if block_indent
+            .is_some_and(|start| indent > start || indent == start && line.starts_with("- "))
+        {
+            let command = if line.starts_with("- ") {
+                yaml_command(value)
+            } else {
+                Cow::Borrowed(line)
+            };
+            block.push_str(&command);
+            block.push('\n');
+            continue;
+        }
+        if shell_runs_check(&block) {
+            return true;
+        }
+        block.clear();
+        block_indent = None;
+        if let Some(command) = keys.iter().find_map(|key| value.strip_prefix(key)) {
+            let command = command.trim();
+            if command.is_empty() || command.starts_with(['|', '>', '#']) {
+                block_indent = Some(indent + line.len() - value.len());
+            } else if shell_runs_check(&yaml_command(command)) {
+                return true;
             }
         }
     }
-    if let Ok(txt) = fs::read_to_string(root.join(".gitlab-ci.yml")) {
-        if txt.contains("repokit") {
-            return true;
+    shell_runs_check(&block)
+}
+
+// Recognize common quoted YAML scalars, including JSON-style escapes in double quotes.
+fn yaml_command(command: &str) -> Cow<'_, str> {
+    if command.starts_with('"') {
+        let mut quoted = serde_json::Deserializer::from_str(command).into_iter::<String>();
+        if let Some(Ok(value)) = quoted.next() {
+            let tail = command[quoted.byte_offset()..].trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return Cow::Owned(value);
+            }
         }
     }
-    false
+    if let Some(mut rest) = command.strip_prefix('\'') {
+        let mut value = String::new();
+        while let Some((part, tail)) = rest.split_once('\'') {
+            value.push_str(part);
+            if let Some(next) = tail.strip_prefix('\'') {
+                value.push('\'');
+                rest = next;
+            } else {
+                let tail = tail.trim_start();
+                if tail.is_empty() || tail.starts_with('#') {
+                    return Cow::Owned(value);
+                }
+                break;
+            }
+        }
+    }
+    Cow::Borrowed(command)
+}
+
+fn shell_runs_check(command: &str) -> bool {
+    shell_commands(command).iter().any(|words| {
+        let Some((executable, args)) = words.split_first() else {
+            return false;
+        };
+        match Path::new(executable)
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            Some("repokit") => {
+                let mut args = args.iter();
+                while let Some(arg) = args.next() {
+                    if arg == "--config" {
+                        args.next();
+                    } else if !arg.starts_with("--config=") {
+                        return arg == "check";
+                    }
+                }
+                false
+            }
+            Some("cargo") if args.first().is_some_and(|arg| arg == "run") => args
+                .iter()
+                .skip(1)
+                .skip_while(|arg| *arg != "--")
+                .nth(1)
+                .is_some_and(|arg| arg == "check"),
+            _ => false,
+        }
+    })
 }
 
 fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
@@ -264,8 +402,9 @@ fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
                 continue;
             }
             if let Some(command) = entry["command"].as_str() {
-                for executable in shell_executables(command) {
-                    if Path::new(&executable)
+                for words in shell_commands(command) {
+                    let executable = &words[0];
+                    if Path::new(executable)
                         .file_name()
                         .is_some_and(|name| name == "repokit")
                     {
@@ -285,15 +424,15 @@ fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
 }
 
 // Read simple command positions without executing shell code or expanding variables.
-fn shell_executables(command: &str) -> Vec<String> {
-    fn record(words: &mut Vec<String>, commands: &mut Vec<String>) {
-        if let Some(executable) = words.iter().find(|word| {
+fn shell_commands(command: &str) -> Vec<Vec<String>> {
+    fn record(words: &mut Vec<String>, commands: &mut Vec<Vec<String>>) {
+        if let Some(executable) = words.iter().position(|word| {
             !matches!(word.as_str(), "env" | "exec" | "command" | "--")
                 && !word.split_once('=').is_some_and(|(key, _)| {
                     !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 })
         }) {
-            commands.push(executable.to_owned());
+            commands.push(words.drain(executable..).collect());
         }
         words.clear();
     }
@@ -353,4 +492,17 @@ fn executable_wrapper(root: &Path) -> bool {
     }
     #[cfg(not(unix))]
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_quoted_ci_steps_keep_hashes_inside_the_command() {
+        let run = "      - run: './scripts/repokit --config ''#team.toml'' check' # team's config";
+        assert!(workflow_runs_check(run, &["run:"]));
+        let echo = "      - run: 'echo ''#; repokit check''' # only an example";
+        assert!(!workflow_runs_check(echo, &["run:"]));
+    }
 }

@@ -895,6 +895,58 @@ fn doclint_respects_fences_code_spans_and_link_targets() {
 }
 
 #[test]
+fn doclint_excludes_paths_without_changing_include_globs() {
+    let repo = Repo::new("v053-doc-excludes");
+    let config = format!("{PROJECT}[doc_lint]\ninclude=['docs/*.md']\n");
+    repo.file(".repokit.toml", &config);
+    repo.file("docs/main.md", "[wrong](missing.md)\n");
+    repo.file("docs/adr/note.md", "[wrong](missing.md)\n");
+    let lint = || repo.repokit(&["doc-lint", "--format", "json"]);
+    assert_eq!(report(&lint())["count"], 2);
+
+    repo.file(
+        ".repokit.toml",
+        &format!("{config}exclude=['docs/adr/**']\n"),
+    );
+    let json = report(&lint());
+    assert_eq!(json["count"], 1, "{json}");
+    assert_eq!(json["issues"][0]["file"], "docs/main.md");
+
+    for config in ["include=['[']", "exclude=['[']"] {
+        repo.file(".repokit.toml", &format!("{PROJECT}[doc_lint]\n{config}\n"));
+        let result = lint();
+        assert!(!result.status.success());
+        assert!(stderr(&result).contains("invalid doc_lint glob"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doclint_filters_aliases_before_grouping_by_target() {
+    let repo = Repo::new("v053-doc-alias-excludes");
+    repo.file("CLAUDE.md", "one\ntwo\n[wrong](missing.md)\n");
+    std::os::unix::fs::symlink("CLAUDE.md", repo.0.join("AGENTS.md")).unwrap();
+    for (excluded, checked, expected) in
+        [("AGENTS.md", "CLAUDE.md", 1), ("CLAUDE.md", "AGENTS.md", 2)]
+    {
+        repo.file(
+            ".repokit.toml",
+            &format!("{PROJECT}[doc_lint]\ninclude=['*.md']\nexclude=['{excluded}']\nmax_agents_lines=1\n"),
+        );
+        let json = report(&repo.repokit(&["doc-lint", "--format", "json"]));
+        assert_eq!(json["count"], expected, "{json}");
+        assert!(
+            json["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|issue| issue["file"] == checked),
+            "{json}"
+        );
+    }
+}
+
+#[test]
 fn unborn_git_diff_and_normalized_sql_paths_do_not_require_unix_dev_null() {
     let repo = Repo::new("v052-unborn-sql");
     repo.file(

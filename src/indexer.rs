@@ -60,6 +60,7 @@ pub struct ModuleInfo {
     pub dir: String,
     pub langs: BTreeSet<String>,
     pub file_count: usize,
+    pub is_entrypoint: bool,
     pub doc_summary: Option<String>,
     pub symbols: Vec<Symbol>,
 }
@@ -121,7 +122,8 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ".".to_string());
 
-            let (doc_comment, file_symbols) = parse_file(lang, &rel, &src, check_conflicts)?;
+            let (doc_comment, file_symbols, is_entrypoint) =
+                parse_file(lang, &rel, &src, check_conflicts)?;
 
             let module = index
                 .modules
@@ -130,11 +132,13 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                     dir,
                     langs: BTreeSet::new(),
                     file_count: 0,
+                    is_entrypoint: false,
                     doc_summary: None,
                     symbols: Vec::new(),
                 });
             module.langs.insert(lang.display_name().to_string());
             module.file_count += 1;
+            module.is_entrypoint |= is_entrypoint;
             if module.doc_summary.is_none() {
                 module.doc_summary = doc_comment;
             }
@@ -278,27 +282,35 @@ fn parse_file(
     rel: &str,
     src: &str,
     check_conflicts: bool,
-) -> Result<(Option<String>, Vec<Symbol>), String> {
+) -> Result<(Option<String>, Vec<Symbol>, bool), String> {
     let mut parser = Parser::new();
     parser
         .set_language(&language(lang))
         .map_err(|e| format!("tree-sitter language init failed for {rel}: {e}"))?;
 
     let Some(tree) = parser.parse(src, None) else {
-        return Ok((None, Vec::new()));
+        return Ok((None, Vec::new(), false));
     };
     let root = tree.root_node();
     if check_conflicts && root.has_error() && bare_merge_separator(src, root) {
         return Err(format!("unresolved merge conflict in {rel}"));
     }
 
-    let result = match lang {
-        Lang::Go => extract_go(root, rel, src),
+    let (doc, symbols) = match lang {
+        Lang::Go => return Ok(extract_go(root, rel, src)),
         Lang::TypeScript | Lang::Tsx => extract_ts(root, rel, src),
         Lang::Python => extract_python(root, rel, src),
         Lang::Rust => extract_rust(root, rel, src),
     };
-    Ok(result)
+    let is_entrypoint = match lang {
+        Lang::Python => rel.rsplit('/').next() == Some("__main__.py"),
+        Lang::Rust => matches!(
+            rel.rsplitn(5, '/').collect::<Vec<_>>().as_slice(),
+            [_, "bin", "src", ..] | ["main.rs", _, "bin", "src", ..]
+        ),
+        _ => false,
+    };
+    Ok((doc, symbols, is_entrypoint))
 }
 
 fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
@@ -336,8 +348,10 @@ fn first_sentence(raw: &str) -> Option<String> {
     Some(sentence)
 }
 
-fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symbol>) {
+fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symbol>, bool) {
     let mut symbols = Vec::new();
+    let mut main_package = false;
+    let mut main_function = false;
     let mut pkg_doc: Option<String> = None;
     let mut cursor = root.walk();
     let children: Vec<Node<'_>> = root.children(&mut cursor).collect();
@@ -345,6 +359,9 @@ fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symb
     for (idx, child) in children.iter().enumerate() {
         match child.kind() {
             "package_clause" => {
+                main_package = child.named_children(&mut child.walk()).any(|name| {
+                    name.kind() == "package_identifier" && node_text(name, src) == "main"
+                });
                 // Collect contiguous comments right before package_clause
                 let mut lines = Vec::new();
                 let mut i = idx;
@@ -392,6 +409,18 @@ fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symb
             "function_declaration" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
                     let name = node_text(name_node, src).to_string();
+                    main_function |= name == "main"
+                        && !child.has_error()
+                        && child
+                            .child_by_field_name("parameters")
+                            .is_some_and(|params| {
+                                !params
+                                    .named_children(&mut params.walk())
+                                    .any(|n| n.kind() != "comment")
+                            })
+                        && child.child_by_field_name("type_parameters").is_none()
+                        && child.child_by_field_name("result").is_none()
+                        && child.child_by_field_name("body").is_some();
                     let exported = is_go_exported(&name);
                     symbols.push(Symbol {
                         name,
@@ -429,7 +458,11 @@ fn extract_go(root: Node<'_>, rel: &str, src: &str) -> (Option<String>, Vec<Symb
         }
     }
 
-    (pkg_doc, symbols)
+    (
+        pkg_doc,
+        symbols,
+        main_package && main_function && !rel.ends_with("_test.go"),
+    )
 }
 
 fn is_go_exported(name: &str) -> bool {
@@ -683,7 +716,7 @@ mod tests {
 
     #[test]
     fn extracts_go_ts_python_rust_symbols() {
-        let (_, go_syms) = parse_file(
+        let (_, go_syms, _) = parse_file(
             Lang::Go,
             "a.go",
             "// Package a does things.\npackage a\ntype Store interface{}\ntype Server struct{}\nfunc New() {}\nfunc (s *Server) Handle() {}\nfunc helper() {}\n",
@@ -700,7 +733,7 @@ mod tests {
         assert!(go_names.contains(&("Server.Handle", true)));
         assert!(go_names.contains(&("helper", false)));
 
-        let (_, ts_syms) = parse_file(
+        let (_, ts_syms, _) = parse_file(
             Lang::Tsx,
             "App.tsx",
             "export interface Props { id: string }\nexport default function App() { return <div/> }\nexport const helper = () => 1;\nfunction priv() {}\n",
@@ -716,7 +749,7 @@ mod tests {
         assert!(ts_names.contains(&("helper", SymbolKind::Func, true)));
         assert!(ts_names.contains(&("priv", SymbolKind::Func, false)));
 
-        let (py_doc, py_syms) = parse_file(
+        let (py_doc, py_syms, _) = parse_file(
             Lang::Python,
             "svc.py",
             "\"\"\"Catalog service.\"\"\"\nclass Catalog:\n    pass\n@dec\ndef load_items():\n    pass\ndef _internal():\n    pass\n",
@@ -732,7 +765,7 @@ mod tests {
         assert!(py_names.contains(&("load_items", true)));
         assert!(py_names.contains(&("_internal", false)));
 
-        let (rs_doc, rs_syms) = parse_file(
+        let (rs_doc, rs_syms, _) = parse_file(
             Lang::Rust,
             "lib.rs",
             "//! Core engine.\npub trait Engine {}\npub struct Kernel;\npub fn boot() {}\nfn secret() {}\n",

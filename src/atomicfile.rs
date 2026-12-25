@@ -7,14 +7,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+pub enum WriteMode<'a> {
+    Unconditional,
+    IfAbsent,
+    IfMatches(&'a [u8]),
+}
+
 pub fn write_project(
     root: &Path,
     path: &Path,
     contents: &[u8],
-    expected: Option<&[u8]>,
+    write_mode: WriteMode<'_>,
 ) -> io::Result<()> {
     let path = project_path(root, path)?;
-    replace_entry(&path, expected, |file| file.write_all(contents))?;
+    replace_entry(&path, write_mode, |file| file.write_all(contents))?;
     crate::gitignore::GitIgnore::invalidate(root);
     Ok(())
 }
@@ -51,7 +57,9 @@ pub fn write_report(path: &Path, contents: &[u8]) -> io::Result<()> {
         std::env::current_dir()?.canonicalize()?.join(path)
     };
     validate_path(&path, false)?;
-    replace_entry(&path, None, |file| file.write_all(contents))
+    replace_entry(&path, WriteMode::Unconditional, |file| {
+        file.write_all(contents)
+    })
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -90,14 +98,14 @@ fn validate_path(path: &Path, create: bool) -> io::Result<Option<fs::Metadata>> 
 #[cfg(unix)]
 fn replace_entry(
     path: &Path,
-    expected: Option<&[u8]>,
+    write_mode: WriteMode<'_>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::fs::{
-        fchmod, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+        fchmod, linkat, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode,
+        OFlags,
     };
     use rustix::io::Errno;
-    use std::io::Read;
 
     let name = path
         .file_name()
@@ -150,19 +158,17 @@ fn replace_entry(
         }
         write(&mut file)?;
         file.sync_all()?;
+        if matches!(write_mode, WriteMode::IfAbsent) {
+            linkat(&fd, temporary.as_str(), &fd, name, AtFlags::empty())?;
+            unlinkat(&fd, temporary.as_str(), AtFlags::empty())?;
+            return Ok(());
+        }
         mode()?;
-        if let Some(expected) = expected {
+        let opened;
+        if let WriteMode::IfMatches(expected) = write_mode {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let file = File::from(openat(&fd, name, flags, Mode::empty())?);
-            let mut current = Vec::new();
-            if !file.metadata()?.is_file() {
-                return Err(invalid("destination must be a regular file"));
-            }
-            file.take(expected.len() as u64 + 1)
-                .read_to_end(&mut current)?;
-            if current != expected {
-                return Err(io::Error::other("target changed before replacement"));
-            }
+            opened = File::from(openat(&fd, name, flags, Mode::empty())?);
+            verify_snapshot(&fd, name, &opened, expected)?;
         }
         renameat(&fd, temporary.as_str(), &fd, name)?;
         Ok(())
@@ -173,10 +179,52 @@ fn replace_entry(
     result
 }
 
+#[cfg(unix)]
+fn verify_snapshot(
+    fd: &impl std::os::fd::AsFd,
+    name: &std::ffi::OsStr,
+    file: &File,
+    expected: &[u8],
+) -> io::Result<()> {
+    use rustix::fs::{fstat, statat, AtFlags, FileType};
+    use rustix::io::Errno;
+    use std::io::Read;
+
+    let changed = || io::Error::other("target changed before replacement");
+    let opened = fstat(file)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile {
+        return Err(invalid("destination must be a regular file"));
+    }
+    let mut current = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut current)?;
+    if current != expected {
+        return Err(changed());
+    }
+
+    // POSIX renameat has no inode CAS. Recheck after reading to detect changes
+    // during the read without a lock, though rename still follows a separate syscall.
+    let latest = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(latest) => latest,
+        Err(Errno::NOENT) => return Err(changed()),
+        Err(err) => return Err(err.into()),
+    };
+    if FileType::from_raw_mode(latest.st_mode) != FileType::RegularFile
+        || latest.st_dev != opened.st_dev
+        || latest.st_ino != opened.st_ino
+        || latest.st_size != opened.st_size
+        || latest.st_mtime != opened.st_mtime
+        || latest.st_mtime_nsec != opened.st_mtime_nsec
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn replace_entry(
     path: &Path,
-    expected: Option<&[u8]>,
+    write_mode: WriteMode<'_>,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     validate_path(path, false)?;
@@ -202,7 +250,12 @@ fn replace_entry(
         file.sync_all()?;
         drop(file);
         validate_path(path, false)?;
-        if let Some(expected) = expected {
+        if matches!(write_mode, WriteMode::IfAbsent) {
+            fs::hard_link(&temporary, path)?;
+            fs::remove_file(&temporary)?;
+            return Ok(());
+        }
+        if let WriteMode::IfMatches(expected) = write_mode {
             if fs::read(path)? != expected {
                 return Err(io::Error::other("target changed before replacement"));
             }
@@ -221,6 +274,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn if_absent_preserves_a_target_created_during_the_write() {
+        let root =
+            std::env::temp_dir().join(format!("repokit-atomic-absent-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.canonicalize().unwrap().join("CODEMAP.md");
+        let manual = b"# A handwritten map\r\n";
+
+        let result = replace_entry(&target, WriteMode::IfAbsent, |file| {
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+            fs::write(&target, manual)?;
+            file.write_all(b"generated")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), manual);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        let result = write_project(&root, &target, b"generated", WriteMode::IfAbsent);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), manual);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn if_matches_rejects_replaced_target_with_old_descriptor_open() {
+        let root =
+            std::env::temp_dir().join(format!("repokit-atomic-match-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("CODEMAP.md");
+        let replacement = root.join("handwritten.md");
+        fs::write(&target, b"original").unwrap();
+        let opened = File::open(&target).unwrap();
+        let dir = File::open(&root).unwrap();
+
+        fs::write(&replacement, b"replaced").unwrap();
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(opened.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        fs::rename(&replacement, &target).unwrap();
+
+        let error =
+            verify_snapshot(&dir, target.file_name().unwrap(), &opened, b"original").unwrap_err();
+        assert_eq!(error.to_string(), "target changed before replacement");
+        assert_eq!(fs::read(&target).unwrap(), b"replaced");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_write_preserves_target_and_removes_only_temporary_file() {
         let root = std::env::temp_dir().join(format!("repokit-atomic-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -232,14 +337,14 @@ mod tests {
             fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
         }
         let permissions = fs::metadata(&target).unwrap().permissions();
-        let result = replace_entry(&target, None, |file| {
+        let result = replace_entry(&target, WriteMode::Unconditional, |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("simulated write failure"))
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        write_project(&root, &target, b"replacement", None).unwrap();
+        write_project(&root, &target, b"replacement", WriteMode::Unconditional).unwrap();
         assert_eq!(fs::metadata(&target).unwrap().permissions(), permissions);
         fs::remove_dir_all(root).unwrap();
     }

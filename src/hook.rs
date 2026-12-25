@@ -133,12 +133,15 @@ fn collect_stop_issues(
             {
                 details.push(format!("[codemap] preserved existing handwritten {out_rel}; use an explicit codemap command to replace it"));
             } else {
-                let expected = existing.as_deref().map(str::as_bytes);
+                let write_mode = match existing.as_deref() {
+                    Some(map) => crate::atomicfile::WriteMode::IfMatches(map.as_bytes()),
+                    None => crate::atomicfile::WriteMode::IfAbsent,
+                };
                 crate::atomicfile::write_project(
                     &root,
                     Path::new(out_rel),
                     rendered.as_bytes(),
-                    expected,
+                    write_mode,
                 )
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
             }

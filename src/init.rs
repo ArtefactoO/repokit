@@ -55,8 +55,13 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
             .map_err(|err| format!("failed to write {file}: {err}"))
     };
     let write = |file: &str, content: &str| {
-        crate::atomicfile::write_project(root, Path::new(file), content.as_bytes(), None)
-            .map_err(|err| format!("failed to write {file}: {err}"))
+        crate::atomicfile::write_project(
+            root,
+            Path::new(file),
+            content.as_bytes(),
+            crate::atomicfile::WriteMode::Unconditional,
+        )
+        .map_err(|err| format!("failed to write {file}: {err}"))
     };
     for file in [
         ".repokit.toml",

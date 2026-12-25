@@ -16,9 +16,17 @@ pub struct Config {
     #[serde(default)]
     pub arch_lint: ArchLintConfig,
     #[serde(default)]
+    pub audit: AuditConfig,
+    #[serde(default)]
     pub impact: ImpactConfig,
     #[serde(default)]
     pub doctor: DoctorConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuditConfig {
+    pub allow_orphan_modules: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +122,8 @@ pub struct DomainDoc {
 pub struct DocLintConfig {
     #[serde(default)]
     pub include: Vec<String>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
     #[serde(default = "default_true")]
     pub forbid_line_refs: bool,
     #[serde(default = "default_true")]
@@ -132,6 +142,7 @@ impl Default for DocLintConfig {
     fn default() -> Self {
         Self {
             include: Vec::new(),
+            exclude: Vec::new(),
             forbid_line_refs: true,
             check_relative_links: true,
             check_anchors: true,
