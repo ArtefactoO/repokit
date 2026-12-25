@@ -13,7 +13,6 @@ max_lines = 600
 strict_ratchet = true
 
 [arch_lint.file_size.allow_max]
-"src/deps.rs" = 801
 "src/indexer.rs" = 785
 "src/openapidiff.rs" = 1040
 "src/seclint.rs" = 1264

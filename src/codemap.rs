@@ -372,12 +372,17 @@ pub fn run_codemap(
 ) -> Result<(), String> {
     let mode = if check { Mode::Check } else { Mode::Replace };
     match codemap_status(root, cfg, index, deps, output_override, mode)? {
-        Ok(status) => {
-            println!("{status}");
+        Ok(map) => {
+            println!("{}", map.status);
             Ok(())
         }
         Err(issue) => Err(issue.detail),
     }
+}
+
+pub struct CheckedMap {
+    pub status: String,
+    pub rendered: String,
 }
 
 pub fn codemap_status(
@@ -387,7 +392,7 @@ pub fn codemap_status(
     deps: &DepGraph,
     output_override: Option<&str>,
     mode: Mode,
-) -> Result<Result<String, crate::report::ReportIssue>, String> {
+) -> Result<Result<CheckedMap, crate::report::ReportIssue>, String> {
     let out_rel = output_override.unwrap_or(&cfg.codemap.output);
     let out_path = root.join(out_rel);
     let snapshot = if matches!(mode, Mode::Sync) {
@@ -409,10 +414,13 @@ pub fn codemap_status(
                 reason: String::new(),
             }));
         }
-        return Ok(Ok(format!(
-            "codemap: {out_rel} is up to date ({} bytes) ✓",
-            rendered.len()
-        )));
+        return Ok(Ok(CheckedMap {
+            status: format!(
+                "codemap: {out_rel} is up to date ({} bytes) ✓",
+                rendered.len()
+            ),
+            rendered,
+        }));
     }
 
     let write_mode = match (&mode, snapshot.as_deref()) {
@@ -436,13 +444,16 @@ pub fn codemap_status(
             format!("failed to write {}: {err}", out_path.display())
         }
     })?;
-    Ok(Ok(format!(
-        "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
-        out_rel,
-        rendered.len(),
-        index.modules.len(),
-        index.all_symbols.len()
-    )))
+    Ok(Ok(CheckedMap {
+        status: format!(
+            "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
+            out_rel,
+            rendered.len(),
+            index.modules.len(),
+            index.all_symbols.len()
+        ),
+        rendered,
+    }))
 }
 
 pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), String> {

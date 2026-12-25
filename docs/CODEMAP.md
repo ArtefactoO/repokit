@@ -5,4 +5,15 @@
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 34 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `CodemapConfig` (struct), `CommentLintConfig` (struct) (+131) |
+| `src` | 34 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `CheckedMap` (struct), `CodemapConfig` (struct) (+144) |
+| `src/archlint` | 1 | `check` (fn) |
+| `src/deps` | 1 | `Import` (struct), `Resolver` (struct) |
+| `src/hook` | 1 | `install` (fn) |
+
+## Module Dependencies
+
+| Module | Depends On |
+|---|---|
+| `src/archlint` | `src`, `src/deps` |
+| `src/deps` | `src` |
+| `src/hook` | `src` |

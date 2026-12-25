@@ -12,7 +12,7 @@ pub enum Format {
     Gitlab,
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Options {
     /// Diagnostic report format
     #[arg(long, value_enum, default_value = "text")]

@@ -23,6 +23,130 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+pub fn git_at_checkout(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(root);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_IMPLICIT_WORK_TREE",
+    ] {
+        git.env_remove(key);
+    }
+    git
+}
+
+pub fn git_path(bytes: &[u8]) -> Result<&Path, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes)
+            .map(Path::new)
+            .map_err(|err| err.to_string())
+    }
+}
+
+pub fn reject_case_collision(root: &Path, path: &str) -> Result<(), String> {
+    let files = git(root, &["ls-files", "-z"])?;
+    let folded = path.to_lowercase();
+    for existing in files
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+    {
+        if existing != path && existing.to_lowercase() == folded {
+            return Err(format!(
+                "cannot stage {path}: it conflicts with tracked path {existing} by case; rename it with git mv"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn stage_blob(root: &Path, path: &str, contents: &[u8]) -> Result<(), String> {
+    let list = git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            path,
+        ],
+    )?;
+    let suffix = format!("\t{path}");
+    let mut mode = None;
+    for entry in list.split(|byte| *byte == 0) {
+        let Some(metadata) = entry.strip_suffix(suffix.as_bytes()) else {
+            continue;
+        };
+        let metadata = std::str::from_utf8(metadata).map_err(|err| err.to_string())?;
+        let mut fields = metadata.split_ascii_whitespace();
+        match (fields.next(), fields.nth(1)) {
+            (Some(current @ ("100644" | "100755")), Some("0")) => mode = Some(current),
+            _ => {
+                return Err(format!(
+                    "cannot stage {path}: existing index entry is not a resolved regular file"
+                ))
+            }
+        }
+    }
+    if mode.is_none() {
+        let ignored = git(
+            root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+                path,
+            ],
+        )?;
+        if ignored
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == path.as_bytes())
+        {
+            return Err(format!("cannot stage {path}: ignored by Git"));
+        }
+    }
+
+    // Hash the checked bytes so a later working-copy write cannot affect the index.
+    let mut child = Command::new("git")
+        .args(["hash-object", "-w", "--stdin", "--no-filters"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("cannot run git hash-object: {err}"))?;
+    let written = child.stdin.take().unwrap().write_all(contents);
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("git hash-object: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git hash-object: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    written.map_err(|err| format!("git hash-object input: {err}"))?;
+    let object = std::str::from_utf8(&output.stdout)
+        .map_err(|err| err.to_string())?
+        .trim();
+    let cacheinfo = format!("{},{object},{path}", mode.unwrap_or("100644"));
+    reject_case_collision(root, path)?;
+    git(root, &["update-index", "--add", "--cacheinfo", &cacheinfo])?;
+    Ok(())
+}
+
 pub fn read_blobs(root: &Path, ids: &BTreeSet<&str>) -> Result<BTreeMap<String, String>, String> {
     if ids.is_empty() {
         return Ok(BTreeMap::new());

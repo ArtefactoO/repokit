@@ -291,6 +291,10 @@ pub struct ArchRule {
     pub name: String,
     pub from: Vec<String>,
     #[serde(default)]
+    pub scope: RuleScope,
+    #[serde(default)]
+    pub only_changed: bool,
+    #[serde(default)]
     pub forbid_imports: Vec<String>,
     #[serde(default)]
     pub forbid_pattern: Option<String>,
@@ -298,6 +302,14 @@ pub struct ArchRule {
     pub allow_files: Vec<String>,
     #[serde(default)]
     pub reason: String,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleScope {
+    #[default]
+    Code,
+    Repo,
 }
 
 #[derive(Debug, Default, Deserialize)]
