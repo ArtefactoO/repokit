@@ -8,7 +8,7 @@ The `scripts/repokit` wrapper downloads the pinned binary for your OS and archit
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.3/wrapper/repokit -o scripts/repokit
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.4/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
 ./scripts/repokit init
 ./scripts/repokit audit

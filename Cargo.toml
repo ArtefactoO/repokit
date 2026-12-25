@@ -1,6 +1,6 @@
 [package]
 name = "repokit"
-version = "0.5.3"
+version = "0.5.4"
 edition = "2021"
 description = "Universal polyglot codemap, doc-lint, symbol search, and environment doctor for AI-assisted repos"
 
