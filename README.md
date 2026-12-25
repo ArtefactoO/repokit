@@ -39,7 +39,7 @@ chmod +x scripts/repokit
 
 Run `repokit install-hooks` to install `.githooks/pre-commit` and set `core.hooksPath = .githooks` in the shared Git configuration. Linked worktrees inherit this setting. Commit the generated hook so it is available in each worktree that checks out the file. The hook uses an executable `scripts/repokit` when present and falls back to `repokit` on PATH.
 
-The default hook runs read-only `check` and blocks a commit if the map is stale or a lint check fails. Install with `--sync` to refresh the map and stage it after all checks pass. Rerunning the command updates a generated hook. Use `--force` to replace a handwritten hook or a custom `core.hooksPath`.
+The default hook runs read-only `check` and blocks a commit if the map is stale or a lint check fails. Install with `--sync` to refresh the map and stage it after all checks pass. Sync generates the map from the working copy, so prefer the default check mode when staging partial changes. Use `--config` with `install-hooks` to select a configuration file inside the current worktree. Rerunning the command updates a generated hook. Use `--force` to replace a handwritten hook or a custom `core.hooksPath`.
 
 ## Reports
 

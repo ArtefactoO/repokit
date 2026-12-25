@@ -5,7 +5,8 @@ use crate::deps::{self, DepGraph};
 use crate::gitdiff::Changes;
 use crate::{seclint, sources};
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -16,15 +17,43 @@ pub(super) fn check(
     graph: &DepGraph,
     changes: Option<&Changes>,
 ) -> Result<Vec<ArchViolation>, String> {
-    if rules.is_empty() {
-        return Ok(Vec::new());
-    }
-    let code = sources::files(root, &codemap.include_dirs)
-        .into_iter()
-        .filter(|file| !deps::excluded(file, codemap))
-        .collect();
-    let mut repo = None;
-    let mut resolver = Resolver::new(root, &code, &graph.known_modules);
+    check_with_scan(root, rules, codemap, graph, changes, |dirs| {
+        sources::files(root, dirs)
+    })
+}
+
+fn check_with_scan(
+    root: &Path,
+    rules: &[ArchRule],
+    codemap: &CodemapConfig,
+    graph: &DepGraph,
+    changes: Option<&Changes>,
+    scan: impl Fn(&[String]) -> BTreeSet<String>,
+) -> Result<Vec<ArchViolation>, String> {
+    let repo = OnceCell::new();
+    let code = OnceCell::new();
+    let repo_files = || repo.get_or_init(|| scan(&[".".into()]));
+    let code_files = || {
+        if codemap.include_dirs.as_slice() == ["."] {
+            if codemap.exclude_patterns.is_empty() {
+                return repo_files();
+            }
+            return code.get_or_init(|| {
+                repo_files()
+                    .iter()
+                    .filter(|file| !deps::excluded(file, codemap))
+                    .cloned()
+                    .collect()
+            });
+        }
+        code.get_or_init(|| {
+            scan(&codemap.include_dirs)
+                .into_iter()
+                .filter(|file| !deps::excluded(file, codemap))
+                .collect()
+        })
+    };
+    let mut resolver = None;
     let read = |file: &str| fs::read_to_string(root.join(file)).ok();
     let mut parsed = BTreeMap::new();
     let mut violations = Vec::new();
@@ -45,8 +74,8 @@ pub(super) fn check(
             continue;
         }
         let files = match rule.scope {
-            RuleScope::Code => &code,
-            RuleScope::Repo => repo.get_or_insert_with(|| sources::files(root, &[".".into()])),
+            RuleScope::Code => code_files(),
+            RuleScope::Repo => repo_files(),
         };
         let mut patterns = Vec::new();
         for file in files {
@@ -69,6 +98,9 @@ pub(super) fn check(
                 && (from_file || from.is_match(deps::module_dir(file)))
                 && sources::language(sources::extension(file)).is_some()
             {
+                let resolver = resolver.get_or_insert_with(|| {
+                    Resolver::new(root, code_files(), &graph.known_modules, true)
+                });
                 let imports = match parsed.entry(file.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -148,6 +180,56 @@ fn check_pattern(re: &Regex, src: &str, mut add: impl FnMut(usize, String)) {
                 m.as_str()
             };
             add(idx + 1, format!("forbidden pattern `{excerpt}`"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn repo_text_rules_walk_root_once_without_import_resolution() {
+        let config = crate::config::parse_config(
+            r#"
+[project]
+name = "scans"
+[codemap]
+include_dirs = ["."]
+[[arch_lint.rules]]
+name = "first"
+from = ["**"]
+scope = "repo"
+forbid_pattern = "one"
+[[arch_lint.rules]]
+name = "second"
+from = ["**"]
+scope = "repo"
+forbid_pattern = "two"
+"#,
+        )
+        .unwrap();
+        let scans = Cell::new(0);
+        let mut codemap = config.codemap;
+        for include in [".", "code"] {
+            codemap.include_dirs = vec![include.into()];
+            scans.set(0);
+            let graph = DepGraph::default();
+            check_with_scan(
+                Path::new("."),
+                &config.arch_lint.rules,
+                &codemap,
+                &graph,
+                None,
+                |dirs| {
+                    assert_eq!(dirs, ["."]);
+                    scans.set(scans.get() + 1);
+                    ["sample.ts".into()].into()
+                },
+            )
+            .unwrap();
+            assert_eq!(scans.get(), 1);
         }
     }
 }

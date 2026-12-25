@@ -129,6 +129,11 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    #[command(hide = true)]
+    HookPreCommit {
+        #[arg(long)]
+        sync: bool,
+    },
     /// Run Stop-hook handler for Antigravity, Claude Code, or Codex
     HookStop {
         /// Hook protocol format: agy, claude, or codex
@@ -219,6 +224,29 @@ fn run(cli: Cli) -> Result<(), String> {
         return hook::run_hook_stop(cli.config.as_deref(), format, *sync);
     }
 
+    if let Commands::InstallHooks { sync, force } = cli.command {
+        let root = hook::worktree_root()?;
+        let (cfg, explicit) = hook::pre_commit_config(&root, cli.config.as_deref())?;
+        return hook::install(&root, &cfg.codemap.output, explicit.as_deref(), sync, force);
+    }
+
+    if let Commands::HookPreCommit { sync } = cli.command {
+        let root = hook::worktree_root()?;
+        let (cfg, _) = hook::pre_commit_config(&root, cli.config.as_deref())?;
+        let map = sync
+            .then(|| hook::map_path(&root, &cfg.codemap.output))
+            .transpose()?;
+        let options = CheckOptions {
+            changed: ChangedBase { base: None },
+            report: report::Options::default(),
+        };
+        run_checks(&root, &cfg, &options, !sync, None)?;
+        if let Some(map) = map {
+            gitdiff::git(&root, &["--literal-pathspecs", "add", "--", &map])?;
+        }
+        return Ok(());
+    }
+
     let (root, cfg_path) = config::find_repo_root(cli.config.as_deref())?;
     let cfg = config::load_config(&cfg_path)?;
 
@@ -265,9 +293,6 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::Check { options, fix } => run_checks(&root, &cfg, &options, !fix, None),
-        Commands::InstallHooks { sync, force } => {
-            hook::install(&root, &cfg.codemap.output, sync, force)
-        }
         Commands::Sync { options, ratchet } => {
             run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path))
         }
@@ -339,7 +364,9 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Doctor => doctor::run_doctor(&cfg.doctor),
-        Commands::HookStop { .. } => unreachable!(),
+        Commands::HookStop { .. }
+        | Commands::InstallHooks { .. }
+        | Commands::HookPreCommit { .. } => unreachable!(),
     }
 }
 

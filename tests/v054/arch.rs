@@ -358,3 +358,86 @@ fn config_rejects_unknown_arch_rule_scope() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("expected `code` or `repo`"));
 }
+
+#[test]
+fn typescript_literal_require_is_linted_without_adding_graph_edges() {
+    let repo = Repo::new("v054-ts-require");
+    repo.file(
+        ".repokit.toml",
+        &format!(
+            r#"{PROJECT}
+[codemap]
+include_dirs = ["src"]
+[arch_lint]
+forbid_cycles = true
+[[arch_lint.rules]]
+name = "code"
+from = ["src/app/**"]
+forbid_imports = ["lodash", "@pkg/core/**", "**/dist/**", "src/core"]
+[[arch_lint.rules]]
+name = "repo"
+scope = "repo"
+from = ["src/app/**"]
+forbid_imports = ["lodash", "@pkg/core/**", "**/dist/**", "src/core"]
+"#
+        ),
+    );
+    let code = r#"const lib = require("lodash");
+const pkg = require("@pkg/core/dist/index");
+const theme = require(`../core/dist/theme.css`);
+const core = require("../core/module");
+const dynamic = require(`@pkg/core/dist/${name}`);
+const member = window.require("lodash");
+"#;
+    for ext in ["ts", "tsx", "mts"] {
+        repo.file(&format!("src/app/client.{ext}"), code);
+    }
+    repo.file("src/core/module.ts", "import '../app/client';\n");
+    let results = issues(&repo, &[]);
+    assert_eq!(results.len(), 24, "{results:?}");
+    for ext in ["ts", "tsx", "mts"] {
+        let path = format!("src/app/client.{ext}");
+        for rule in ["code", "repo"] {
+            let findings: Vec<_> = results
+                .iter()
+                .filter(|item| item["file"] == path && item["rule"] == rule)
+                .map(|item| {
+                    (
+                        item["line"].as_u64().unwrap(),
+                        item["detail"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                findings,
+                [
+                    (1, "forbidden import `lodash`"),
+                    (2, "forbidden import `@pkg/core/dist/index`"),
+                    (3, "forbidden import `src/core/dist/theme.css`"),
+                    (4, "forbidden import `src/core`"),
+                ]
+            );
+        }
+    }
+
+    repo.file(
+        "src/app/client.ts",
+        &format!("{code}import core = require('../core/module');\n"),
+    );
+    let results = issues(&repo, &[]);
+    assert_eq!(results.len(), 27, "{results:?}");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|item| item["rule"] == "module-cycle")
+            .count(),
+        1
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|item| item["line"] == 7 && item["detail"] == "forbidden import `src/core`")
+            .count(),
+        2
+    );
+}

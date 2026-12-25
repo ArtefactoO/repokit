@@ -218,33 +218,145 @@ fn should_skip_for_input(input: &StopHookInput, format: HookFormat) -> bool {
     }
 }
 
-pub fn install(root: &Path, output: &str, sync: bool, force: bool) -> Result<(), String> {
-    use crate::atomicfile::{project_path, read_project, write_executable_project, WriteMode};
-    use crate::gitdiff::git;
-    use std::process::Command;
+pub fn worktree_root() -> Result<std::path::PathBuf, String> {
+    let cwd = std::env::current_dir().map_err(|err| err.to_string())?;
+    let root = crate::gitdiff::git(&cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = std::str::from_utf8(root.strip_suffix(b"\n").unwrap_or(&root))
+        .map_err(|err| err.to_string())?;
+    Path::new(root)
+        .canonicalize()
+        .map_err(|err| err.to_string())
+}
 
-    let top = git(root, &["rev-parse", "--show-prefix"])?;
-    if top != b"\n" {
-        return Err("install-hooks requires .repokit.toml at the Git worktree root".into());
+pub fn pre_commit_config(
+    root: &Path,
+    config: Option<&Path>,
+) -> Result<(config::Config, Option<String>), String> {
+    let Some(config) = config else {
+        return config::load_config(&root.join(".repokit.toml")).map(|cfg| (cfg, None));
+    };
+    if config
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err("invalid --config path: parent traversal is forbidden".into());
     }
-    let hooks_path = Command::new("git")
-        .args(["config", "--get", "core.hooksPath"])
+    let path = std::path::absolute(config).map_err(|err| err.to_string())?;
+    let relative = relative_project_path(root, &path)
+        .map_err(|err| format!("invalid --config path: {err}"))?;
+    let contents = crate::atomicfile::read_project(root, Path::new(&relative))
+        .map_err(|err| format!("cannot read config {relative}: {err}"))?;
+    let raw = std::str::from_utf8(&contents).map_err(|err| err.to_string())?;
+    let cfg =
+        config::parse_config(raw).map_err(|err| format!("failed to parse {relative}: {err}"))?;
+    Ok((cfg, Some(relative)))
+}
+
+pub fn map_path(root: &Path, output: &str) -> Result<String, String> {
+    relative_project_path(root, Path::new(output))
+        .map_err(|err| format!("invalid codemap.output: {err}"))
+}
+
+fn relative_project_path(root: &Path, path: &Path) -> Result<String, String> {
+    let path = crate::atomicfile::project_path(root, path).map_err(|err| err.to_string())?;
+    let relative = path.strip_prefix(root).map_err(|err| err.to_string())?;
+    relative
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| "path must be UTF-8 and free of control characters".into())
+}
+
+const HOOKS_PATH: &str = ".githooks";
+const HOOKS_KEY: &str = "core.hooksPath";
+
+fn config_value(root: &Path, options: &[&str], key: &str) -> Result<Option<Vec<u8>>, String> {
+    let result = std::process::Command::new("git")
+        .arg("config")
+        .args(options)
+        .arg(key)
         .current_dir(root)
         .output()
         .map_err(|err| format!("cannot run git config: {err}"))?;
-    if hooks_path.status.success() {
-        if hooks_path.stdout != b".githooks\n" && !force {
-            return Err(
-                "core.hooksPath already points elsewhere; use --force to replace it".into(),
-            );
-        }
-    } else if hooks_path.status.code() != Some(1) || !hooks_path.stderr.is_empty() {
-        return Err(format!(
-            "cannot read core.hooksPath: {}",
-            String::from_utf8_lossy(&hooks_path.stderr).trim()
-        ));
+    if result.status.success() {
+        Ok(Some(result.stdout))
+    } else if result.status.code() == Some(1) && result.stderr.is_empty() {
+        Ok(None)
+    } else {
+        Err(format!(
+            "cannot read {key}: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        ))
     }
+}
 
+fn needs_worktree_override_removal(root: &Path, force: bool) -> Result<bool, String> {
+    let local = config_value(root, &["--local", "--null", "--get"], HOOKS_KEY)?;
+    let effective = config_value(root, &["--show-scope", "--null", "--get"], HOOKS_KEY)?;
+    let (scope, value) = match effective.as_deref() {
+        Some(config) => {
+            let end = config
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or("cannot read the scope of core.hooksPath")?;
+            (&config[..end], Some(&config[end + 1..]))
+        }
+        None => (&b""[..], None),
+    };
+    let worktree_config = config_value(
+        root,
+        &["--local", "--bool", "--get"],
+        "extensions.worktreeConfig",
+    )?;
+    let mut worktree_override = None;
+    if worktree_config.as_deref() == Some(b"true\n") {
+        worktree_override = config_value(
+            root,
+            &["--worktree", "--includes", "--null", "--get"],
+            HOOKS_KEY,
+        )?;
+    }
+    if !force
+        && (local.as_deref().is_some_and(|path| path != b".githooks\0")
+            || value.is_some_and(|path| path != b".githooks\0")
+            || worktree_override
+                .as_deref()
+                .is_some_and(|path| path != b".githooks\0"))
+    {
+        return Err("core.hooksPath already points elsewhere; use --force to replace it".into());
+    }
+    if scope == b"command" && value != Some(b".githooks\0") {
+        return Err("cannot replace core.hooksPath set by the Git command environment".into());
+    }
+    if worktree_override
+        .as_deref()
+        .is_none_or(|path| path == b".githooks\0")
+    {
+        return Ok(false);
+    }
+    let direct = config_value(root, &["--worktree", "--null", "--get-all"], HOOKS_KEY)?;
+    let included = config_value(
+        root,
+        &["--worktree", "--includes", "--null", "--get-all"],
+        HOOKS_KEY,
+    )?;
+    if direct != included {
+        return Err("cannot replace core.hooksPath from an included worktree configuration".into());
+    }
+    Ok(true)
+}
+
+pub fn install(
+    root: &Path,
+    output: &str,
+    config: Option<&str>,
+    sync: bool,
+    force: bool,
+) -> Result<(), String> {
+    use crate::atomicfile::{read_project, write_executable_project, WriteMode};
+    use crate::gitdiff::git;
+
+    let clear_override = needs_worktree_override_removal(root, force)?;
     let path = Path::new(".githooks/pre-commit");
     let previous = match read_project(root, path) {
         Ok(content) => Some(content),
@@ -264,21 +376,19 @@ pub fn install(root: &Path, output: &str, sync: bool, force: bool) -> Result<(),
         );
     }
 
-    let action = if sync {
-        let map = project_path(root, Path::new(output))
-            .map_err(|err| format!("invalid codemap.output: {err}"))?;
-        let root = root.canonicalize().map_err(|err| err.to_string())?;
-        let relative = map.strip_prefix(root).map_err(|err| err.to_string())?;
-        let relative = relative
-            .to_str()
-            .filter(|path| !path.chars().any(char::is_control))
-            .ok_or("codemap.output must be UTF-8 and free of control characters")?;
-        let quoted = relative.replace('\'', "'\\''");
-        format!(
-            "\"$repokit_bin\" sync\nif [ -f './{quoted}' ]; then\n    git --literal-pathspecs add -- './{quoted}'\nfi\n"
-        )
+    if sync {
+        map_path(root, output)?;
+    }
+    let config = config.map_or_else(String::new, |path| {
+        let quoted = path.replace('\'', "'\\''");
+        format!(" --config './{quoted}'")
+    });
+    let command = if sync {
+        "hook-pre-commit --sync"
+    } else if config.is_empty() {
+        "check"
     } else {
-        "exec \"$repokit_bin\" check\n".into()
+        "hook-pre-commit"
     };
 
     let script = format!(
@@ -293,23 +403,30 @@ elif ! repokit_bin=$(command -v repokit); then
     echo "repokit pre-commit: repokit not found in scripts/repokit or PATH" >&2
     exit 1
 fi
-{action}"#
+exec "$repokit_bin"{config} {command}
+"#
     );
     let mode = previous
         .as_deref()
         .map_or(WriteMode::IfAbsent, WriteMode::IfMatches);
+    if clear_override {
+        git(root, &["config", "--worktree", "--unset-all", HOOKS_KEY])?;
+    }
     write_executable_project(root, path, script.as_bytes(), mode)
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     git(
         root,
-        &[
-            "config",
-            "--local",
-            "--replace-all",
-            "core.hooksPath",
-            ".githooks",
-        ],
+        &["config", "--local", "--replace-all", HOOKS_KEY, HOOKS_PATH],
     )?;
+    if config_value(root, &["--local", "--null", "--get"], HOOKS_KEY)?.as_deref()
+        != Some(b".githooks\0")
+        || config_value(root, &["--null", "--get"], HOOKS_KEY)?.as_deref() != Some(b".githooks\0")
+    {
+        return Err(
+            "expected core.hooksPath to be .githooks in the shared config and current worktree"
+                .into(),
+        );
+    }
     println!("install-hooks: installed {}", path.display());
     Ok(())
 }

@@ -235,7 +235,7 @@ fn graph_from_files(
     known_modules: &BTreeSet<String>,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
-    let mut resolver = Resolver::new(root, &files, known_modules);
+    let mut resolver = Resolver::new(root, &files, known_modules, false);
     let mut graph = DepGraph::default();
 
     for rel in &files {

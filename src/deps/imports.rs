@@ -27,6 +27,7 @@ pub(crate) struct Resolver<'a> {
     files: &'a BTreeSet<String>,
     known_modules: &'a BTreeSet<String>,
     python_dirs: BTreeSet<String>,
+    lint_imports: bool,
     go_manifests: BTreeMap<String, Option<Option<String>>>,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Resolver<'a> {
         root: &'a Path,
         files: &'a BTreeSet<String>,
         known_modules: &'a BTreeSet<String>,
+        lint_imports: bool,
     ) -> Self {
         let python_dirs = files
             .iter()
@@ -50,6 +52,7 @@ impl<'a> Resolver<'a> {
             files,
             known_modules,
             python_dirs,
+            lint_imports,
             go_manifests: BTreeMap::new(),
         }
     }
@@ -85,7 +88,14 @@ impl<'a> Resolver<'a> {
                 )?
             }
             "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => {
-                return extract_ts_imports(self.root, file, src, ext, self.known_modules);
+                return extract_ts_imports(
+                    self.root,
+                    file,
+                    src,
+                    ext,
+                    self.known_modules,
+                    self.lint_imports,
+                );
             }
             "py" => extract_py_imports(file, src, self.files, &self.python_dirs),
             "rs" => extract_rs_imports(file, src, self.files, self.known_modules),
@@ -189,6 +199,7 @@ fn extract_ts_imports(
     src: &str,
     ext: &str,
     known_modules: &BTreeSet<String>,
+    lint_imports: bool,
 ) -> Result<(Vec<Import>, bool), String> {
     let mut parser = Parser::new();
     parser
@@ -199,6 +210,8 @@ fn extract_ts_imports(
         .ok_or("TypeScript import parsing failed")?;
     let mut pending = vec![tree.root_node()];
     let parent = Path::new(module_dir(file));
+    // Keep TypeScript CommonJS calls out of the module graph.
+    let require_calls = lint_imports || matches!(ext, "js" | "jsx" | "mjs" | "cjs");
     let mut out = Vec::new();
     while let Some(node) = pending.pop() {
         let mut cursor = node.walk();
@@ -211,7 +224,8 @@ fn extract_ts_imports(
             "call_expression"
                 if node.child_by_field_name("function").is_some_and(|fun| {
                     fun.kind() == "import"
-                        || (matches!(ext, "js" | "jsx" | "mjs" | "cjs")
+                        || (require_calls
+                            && fun.kind() == "identifier"
                             && &src[fun.byte_range()] == "require")
                 }) =>
             {

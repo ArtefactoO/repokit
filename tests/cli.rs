@@ -13,8 +13,17 @@ impl Repo {
         repo
     }
 
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&self.0)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    }
+
     fn git_output(&self, args: &[&str]) -> Output {
-        Command::new("git")
+        self.command("git")
             .args([
                 "-c",
                 "user.name=Repokit Tests",
@@ -54,9 +63,8 @@ impl Repo {
     }
 
     fn repokit(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_repokit"))
+        self.command(env!("CARGO_BIN_EXE_repokit"))
             .args(args)
-            .current_dir(&self.0)
             .output()
             .unwrap()
     }
