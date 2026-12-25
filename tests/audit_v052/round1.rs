@@ -142,6 +142,24 @@ allow_orphan_modules = ['.\tools\importer\']
 }
 
 #[test]
+fn audit_distinguishes_unreadable_maps_and_rejects_parent_traversal_in_allowlist() {
+    let repo = Repo::new("round1-audit-path-errors");
+    repo.file(".repokit.toml", PROJECT);
+    fs::create_dir_all(repo.0.join("docs/CODEMAP.md")).unwrap();
+    let audit = repo.repokit(&["audit"]);
+    succeeded(&audit);
+    assert!(stdout(&audit).contains("cannot read docs/CODEMAP.md"));
+
+    repo.file(
+        ".repokit.toml",
+        &format!("{PROJECT}[audit]\nallow_orphan_modules=['../tools/importer']\n"),
+    );
+    let audit = repo.repokit(&["audit"]);
+    assert!(!audit.status.success());
+    assert!(stderr(&audit).contains("without parent traversal"));
+}
+
+#[test]
 fn audit_checks_ci_commands_in_github_and_gitlab_workflows() {
     let repo = Repo::new("round1-audit-ci");
     repo.file(".repokit.toml", PROJECT);
@@ -163,6 +181,8 @@ fn audit_checks_ci_commands_in_github_and_gitlab_workflows() {
         "      - run: repokit check\n",
         "      - run: |\n          ./scripts/repokit --config path/to/config.toml check\n",
         "      - run: cargo run --locked -- check\n",
+        r##"      - run: "\"./scripts/repokit\" --config \"#custom.toml\" check" # optional comment
+"##,
     ] {
         github(steps);
         assert!(stdout(&repo.repokit(&["audit"])).contains(&format!("[OK]   {label}")));

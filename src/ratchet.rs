@@ -95,7 +95,7 @@ pub fn run(
         root,
         config_path,
         rewritten.as_bytes(),
-        Some(raw.as_bytes()),
+        crate::atomicfile::WriteMode::IfMatches(raw.as_bytes()),
     )
     .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
 }

@@ -23,7 +23,7 @@ chmod +x scripts/repokit
 |---|---|
 | `repokit codemap [--check]` | Generate or verify CODEMAP.md. |
 | `repokit check [--base <ref>]` | Verify CODEMAP.md and run doc-lint and arch-lint in read-only mode. |
-| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances before generating the map. |
+| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances after writing the map. |
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
 | `repokit arch-lint [--base <ref>]` | Run the configured architectural checks. |
 | `repokit ratchet [--check]` | Tighten file-size allowances. With `--check`, report possible reductions and exit nonzero without writing. |
@@ -52,7 +52,7 @@ Unrecognized keys in `.repokit.toml`, including nested settings, are configurati
 
 **Documentation.** `doc-lint` checks links and backtick paths, verifies front-matter `anchors` against the source index and enforces `AGENTS.md` line budgets. Use `<!-- ref-line-ok -->` for an intentional file-and-line reference. Included file symlinks are checked once per canonical target. Directory symlinks are skipped. Set `doc_lint.exclude = ["docs/adr/**"]` to skip matching paths from `doc_lint.include`. Globs match repository-relative paths before file symlinks are grouped.
 
-**Audit.** Set `audit.allow_orphan_modules = ["tools/importer"]` to omit selected directories from the orphan-module recommendation. Entries match exact normalized paths from the repository root. Cycle and impact analysis still includes those modules.
+**Audit.** Set `audit.allow_orphan_modules = ["tools/importer"]` to omit selected directories from the orphan-module recommendation. Entries match exact normalized paths from the repository root and must omit parent traversal. Cycle and impact analysis still includes those modules.
 
 **Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
 

@@ -93,7 +93,7 @@ enum Commands {
     Sync {
         #[command(flatten)]
         options: CheckOptions,
-        /// Tighten per-file size allowances before regenerating CODEMAP.md
+        /// Tighten per-file size allowances after writing CODEMAP.md
         #[arg(long)]
         ratchet: bool,
     },
@@ -249,18 +249,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
-        Commands::Check(options) => run_checks(&root, &cfg, &options, true),
+        Commands::Check(options) => run_checks(&root, &cfg, &options, true, None),
         Commands::Sync { options, ratchet } => {
-            codemap::sync_destination(&root, &cfg.codemap.output)?;
-            if ratchet {
-                ratchet::run(&root, &cfg_path, &cfg, false, !options.report.legacy())?;
-            }
-            let cfg = if ratchet {
-                config::load_config(&cfg_path)?
-            } else {
-                cfg
-            };
-            run_checks(&root, &cfg, &options, false)
+            run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path))
         }
         Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check, false),
         Commands::MergeCodemap {
@@ -339,6 +330,7 @@ fn run_checks(
     cfg: &config::Config,
     options: &CheckOptions,
     check: bool,
+    ratchet_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
     if check && options.report.is_text() {
         archlint::print_ratchet_hints(root, cfg.arch_lint.file_size.as_ref())?;
@@ -353,6 +345,17 @@ fn run_checks(
         codemap::Mode::Sync
     };
     let codemap = codemap::codemap_status(root, cfg, &index, &deps, None, mode);
+    let ratcheted;
+    let cfg = if let Some(path) = ratchet_path {
+        if let Err(error) = codemap {
+            return Err(error);
+        }
+        ratchet::run(root, path, cfg, false, !options.report.legacy())?;
+        ratcheted = config::load_config(path)?;
+        &ratcheted
+    } else {
+        cfg
+    };
     if !options.report.legacy() {
         let mut issues = Vec::new();
         let mut statuses = Vec::new();

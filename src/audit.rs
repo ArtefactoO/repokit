@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::deps::DepGraph;
 use crate::indexer::RepoIndex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -52,17 +53,28 @@ pub fn run_audit(
     );
 
     let codemap_path = root.join(&cfg.codemap.output);
-    let map_exists = codemap_path.is_file();
-    let generated = map_exists
-        && fs::read_to_string(&codemap_path).is_ok_and(|map| crate::codemap::is_generated(&map));
+    let map = fs::metadata(&codemap_path).and_then(|meta| {
+        if meta.is_file() {
+            fs::read_to_string(&codemap_path)
+        } else {
+            Err(std::io::Error::other("expected a regular file"))
+        }
+    });
+    let (generated, hint) = match map {
+        Ok(map) if crate::codemap::is_generated(&map) => (true, String::new()),
+        Ok(_) => (
+            false,
+            "existing map lacks the repokit marker; run `repokit codemap` to replace it".into(),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (false, "run `repokit sync`".into())
+        }
+        Err(err) => (false, format!("cannot read {}: {err}", cfg.codemap.output)),
+    };
     check(
         generated,
         &format!("{} generated", cfg.codemap.output),
-        if map_exists {
-            "existing map lacks the repokit marker; run `repokit codemap` to replace it"
-        } else {
-            "run `repokit sync`"
-        },
+        &hint,
     );
 
     if agents_exists {
@@ -164,16 +176,23 @@ pub fn run_audit(
     );
 
     // 5. Non-blocking orphan module check (modules with 0 incoming imports, excluding entrypoints)
-    let allowed: BTreeSet<_> = cfg
-        .audit
-        .allow_orphan_modules
-        .iter()
-        .map(|path| {
-            let path = path.replace('\\', "/");
-            let path = crate::deps::normalize_path(Path::new(&path));
-            crate::gitdiff::normalized_path(&path.to_string_lossy())
-        })
-        .collect();
+    let mut allowed = BTreeSet::new();
+    for entry in &cfg.audit.allow_orphan_modules {
+        let path = entry.replace('\\', "/");
+        let path = Path::new(&path);
+        if path.components().any(|component| {
+            !matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(format!(
+                "audit.allow_orphan_modules entry `{entry}` must be a repository-relative path without parent traversal"
+            ));
+        }
+        let path = crate::deps::normalize_path(path);
+        allowed.insert(crate::gitdiff::normalized_path(&path.to_string_lossy()));
+    }
     let mut orphan_modules = Vec::new();
     for (dir, module) in &index.modules {
         let is_entrypoint = module.is_entrypoint
@@ -264,11 +283,11 @@ fn workflow_runs_check(yaml: &str, keys: &[&str]) -> bool {
             .is_some_and(|start| indent > start || indent == start && line.starts_with("- "))
         {
             let command = if line.starts_with("- ") {
-                unquote_command(value)
+                yaml_command(value)
             } else {
-                line
+                Cow::Borrowed(line)
             };
-            block.push_str(command);
+            block.push_str(&command);
             block.push('\n');
             continue;
         }
@@ -281,7 +300,7 @@ fn workflow_runs_check(yaml: &str, keys: &[&str]) -> bool {
             let command = command.trim();
             if command.is_empty() || command.starts_with(['|', '>', '#']) {
                 block_indent = Some(indent + line.len() - value.len());
-            } else if shell_runs_check(command) {
+            } else if shell_runs_check(&yaml_command(command)) {
                 return true;
             }
         }
@@ -289,45 +308,54 @@ fn workflow_runs_check(yaml: &str, keys: &[&str]) -> bool {
     shell_runs_check(&block)
 }
 
-fn unquote_command(command: &str) -> &str {
-    command
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .or_else(|| command.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .unwrap_or(command)
+// Recognize common quoted YAML scalars, including JSON-style escapes in double quotes.
+fn yaml_command(command: &str) -> Cow<'_, str> {
+    if command.starts_with('"') {
+        let mut quoted = serde_json::Deserializer::from_str(command).into_iter::<String>();
+        if let Some(Ok(value)) = quoted.next() {
+            let tail = command[quoted.byte_offset()..].trim_start();
+            if tail.is_empty() || tail.starts_with('#') {
+                return Cow::Owned(value);
+            }
+        }
+    }
+    Cow::Borrowed(
+        command
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .unwrap_or(command),
+    )
 }
 
 fn shell_runs_check(command: &str) -> bool {
-    shell_commands(unquote_command(command))
-        .iter()
-        .any(|words| {
-            let Some((executable, args)) = words.split_first() else {
-                return false;
-            };
-            match Path::new(executable)
-                .file_name()
-                .and_then(|name| name.to_str())
-            {
-                Some("repokit") => {
-                    let mut args = args.iter();
-                    while let Some(arg) = args.next() {
-                        if arg == "--config" {
-                            args.next();
-                        } else if !arg.starts_with("--config=") {
-                            return arg == "check";
-                        }
+    shell_commands(command).iter().any(|words| {
+        let Some((executable, args)) = words.split_first() else {
+            return false;
+        };
+        match Path::new(executable)
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            Some("repokit") => {
+                let mut args = args.iter();
+                while let Some(arg) = args.next() {
+                    if arg == "--config" {
+                        args.next();
+                    } else if !arg.starts_with("--config=") {
+                        return arg == "check";
                     }
-                    false
                 }
-                Some("cargo") if args.first().is_some_and(|arg| arg == "run") => args
-                    .iter()
-                    .skip(1)
-                    .skip_while(|arg| *arg != "--")
-                    .nth(1)
-                    .is_some_and(|arg| arg == "check"),
-                _ => false,
+                false
             }
-        })
+            Some("cargo") if args.first().is_some_and(|arg| arg == "run") => args
+                .iter()
+                .skip(1)
+                .skip_while(|arg| *arg != "--")
+                .nth(1)
+                .is_some_and(|arg| arg == "check"),
+            _ => false,
+        }
+    })
 }
 
 fn agent_hooks(root: &Path) -> (Vec<&'static str>, bool) {
