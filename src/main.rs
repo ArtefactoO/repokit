@@ -88,7 +88,13 @@ enum Commands {
     /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
     ArchLint(CheckOptions),
     /// Run all CI checks in one shot: codemap --check + doc-lint + arch-lint
-    Check(CheckOptions),
+    Check {
+        #[command(flatten)]
+        options: CheckOptions,
+        /// Regenerate CODEMAP.md before running the checks
+        #[arg(long)]
+        fix: bool,
+    },
     /// Regenerate CODEMAP.md and immediately run doc-lint + arch-lint
     Sync {
         #[command(flatten)]
@@ -113,6 +119,15 @@ enum Commands {
         theirs: PathBuf,
         /// Regenerate from the current source tree into this file (standalone mode)
         output: Option<PathBuf>,
+    },
+    /// Install a Git pre-commit hook in the current worktree
+    InstallHooks {
+        /// Regenerate and stage CODEMAP.md after a successful check
+        #[arg(long)]
+        sync: bool,
+        /// Replace existing hooksPath or a handwritten pre-commit hook
+        #[arg(long)]
+        force: bool,
     },
     /// Run Stop-hook handler for Antigravity, Claude Code, or Codex
     HookStop {
@@ -249,7 +264,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
-        Commands::Check(options) => run_checks(&root, &cfg, &options, true, None),
+        Commands::Check { options, fix } => run_checks(&root, &cfg, &options, !fix, None),
+        Commands::InstallHooks { sync, force } => {
+            hook::install(&root, &cfg.codemap.output, sync, force)
+        }
         Commands::Sync { options, ratchet } => {
             run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path))
         }

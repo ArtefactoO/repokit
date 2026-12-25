@@ -423,7 +423,13 @@ func group() {
 #[test]
 fn namespace_package_importers_survive_child_module_deletion() {
     let repo = Repo::new("round2-python-namespace");
-    repo.file(".repokit.toml", &format!("{PROJECT}{GRAPH}"));
+    repo.file(
+        ".repokit.toml",
+        &format!(
+            "{PROJECT}{}",
+            GRAPH.replace("forbid_imports = ['**']", "forbid_imports = ['pkg/mod']")
+        ),
+    );
     repo.file("pkg/mod/__init__.py", "value = 1\n");
     repo.file("view/app.py", "from pkg import mod as feature\n");
     repo.file("pkg/other/view.py", "from .. import mod\n");

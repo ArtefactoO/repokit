@@ -22,8 +22,9 @@ chmod +x scripts/repokit
 | Command | What it does |
 |---|---|
 | `repokit codemap [--check]` | Generate or verify CODEMAP.md. |
-| `repokit check [--base <ref>]` | Verify CODEMAP.md and run doc-lint and arch-lint in read-only mode. |
+| `repokit check [--fix] [--base <ref>]` | Verify CODEMAP.md and run doc-lint and arch-lint. With `--fix`, regenerate the map as in `sync`. |
 | `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances after writing the map. |
+| `repokit install-hooks [--sync] [--force]` | Install a Git pre-commit hook that runs `check`, or runs `sync` and stages the map after success. |
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
 | `repokit arch-lint [--base <ref>]` | Run the configured architectural checks. |
 | `repokit ratchet [--check]` | Tighten file-size allowances. With `--check`, report possible reductions and exit nonzero without writing. |
@@ -33,6 +34,12 @@ chmod +x scripts/repokit
 | `repokit merge-codemap <base> <ours> <theirs> [output]` | Accept identical maps during a Git merge. With an explicit output path, regenerate a map from the current source tree. |
 | `repokit symbols <query>` | Search symbols in the source index. |
 | `repokit doctor` | Check configured developer tools. |
+
+## Git pre-commit hook
+
+Run `repokit install-hooks` to install `.githooks/pre-commit` and set `core.hooksPath = .githooks` in the shared Git configuration. Linked worktrees inherit this setting. Commit the generated hook so it is available in each worktree that checks out the file. The hook uses an executable `scripts/repokit` when present and falls back to `repokit` on PATH.
+
+The default hook runs read-only `check` and blocks a commit if the map is stale or a lint check fails. Install with `--sync` to refresh the map and stage it after all checks pass. Rerunning the command updates a generated hook. Use `--force` to replace a handwritten hook or a custom `core.hooksPath`.
 
 ## Reports
 
@@ -56,6 +63,10 @@ Unrecognized keys in `.repokit.toml`, including nested settings, are configurati
 
 **Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
 
+Rules default to `scope = "code"`, which scans `codemap.include_dirs` and honors `codemap.exclude_patterns`. Use `scope = "repo"` to scan from the repository root, including docs, configuration and source files excluded from the code map. Both scopes respect Git ignores and skip symlinks. Use `from` and `allow_files` to select the paths checked by each rule.
+
+`forbid_imports` matches globs against the resolved internal module, the normalized repository-relative path of a relative import, and the original specifier. For example, `["**/dist/**", "@pkg/core/**", "lodash"]` can match generated paths, asset imports, and external or workspace packages. Each import produces at most one finding per rule. The dependency graph still uses internal modules.
+
 **Comments.** `[arch_lint.comments]` supports `max_block_lines`, `forbid_banners`, `check_doc_refs`, `require_inline_tags` and `forbid_commented_code`. Reference checks cover paths such as `docs/CODEMAP.md`, `contracts/device.yaml`, shorthand such as `docs/05 §11`, and `ADR-0005` when `codemap.adrs_dir` is set. Checks cover standalone line comments and C-style blocks in supported languages. Documentation blocks are exempt from inline tags and the commented-code heuristic. Use `comment-ok` or `arch-ok` to exempt a block.
 
 **File sizes.** `[arch_lint.file_size.allow_max]` tracks per-file ceilings above `max_lines`. `strict_ratchet` defaults to `true` and reports obsolete allowances when files reach the common budget. An allowance that can shrink by 20 lines or more gets an informational message. `ratchet` removes allowances for deleted or under-budget files and tightens the remaining ceilings in that table, preserving TOML comments.
@@ -72,11 +83,11 @@ For infrastructure literals, `forbid_hardcoded_dsn` flags connection strings and
 
 **React Query.** `[arch_lint.query_keys]` matches literal root keys used by cache operations against literal `queryKey` definitions in TypeScript. `scan_dirs` defaults to `frontend.api_scan_dirs` when omitted or empty. Use `allow_keys` for keys defined outside the scanned sources, `allow_files` for path globs, or a `query-ok` or `arch-ok` comment for a local exception.
 
-**Enum and dictionary sync.** For each `[[arch_lint.enum_sync]]` rule, give it a `name` and choose either `source_files` globs with a `source_pattern` regex, or `source_openapi_enum = "SchemaName.propertyName"` from `codemap.openapi`. Set `target_file` and `target_pattern`. Both regexes use group 1 for the key. `source_openapi_enum` uses the final dot to separate the schema name from one direct property. Both schema and property can resolve local JSON Pointer references such as `#/components/schemas/ActionKind`. Resolution is limited to 64 references and detects cycles. Optional `ignore` lists exempt source keys, and `reason` appears in diagnostics.
+**Enum and dictionary sync.** For each `[[arch_lint.enum_sync]]` rule, give it a `name` and choose either `source_files` globs with a `source_pattern` regex, or `source_openapi_enum = "SchemaName.propertyName"` from `codemap.openapi`. Set `target_file` and `target_pattern`. Both regexes use group 1 for the key. `source_openapi_enum` uses the final dot to separate the schema name from one direct property. Both schema and property can resolve local JSON Pointer references such as `#/components/schemas/ActionKind`. Resolution is limited to 64 references and detects cycles. By default, the check reports source keys missing from the target. Set `bidirectional = true` to also report target keys missing from the source at their first occurrence. Use `ignore` to exempt keys in either direction and `reason` to explain the rule in diagnostics.
 
 **Route guards.** Each `[[arch_lint.route_guards]]` rule provides a `name`, `files` globs, a `route_pattern` regex with the route in group 1, and `require_any` patterns. The check looks for at least one guard within the registration or handler, including a named handler in the same file when it can resolve it. Use optional capture group 2 in `route_pattern` to identify a handler argument explicitly when registration takes trailing options. Set `window_lines` to change the default 50-line limit. Use `allow_routes` globs or a `guard-ok` or `arch-ok` comment on the registration to exempt a route. See the [Go](examples/go-ts.toml) and [FastAPI](examples/python-tsx.toml) examples.
 
-For comments, SQL, test hygiene and security, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. SQL, test hygiene and security scan the relevant contents of each changed file. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
+For architecture rules, comments, SQL, test hygiene and security, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. Architecture rules, SQL, test hygiene and security scan the relevant contents of each changed file. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
 
 ## CODEMAP.md merge driver
 

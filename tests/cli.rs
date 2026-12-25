@@ -1028,3 +1028,9 @@ mod wave2_round2;
 
 #[path = "audit_v052/cases.rs"]
 mod audit_v052;
+
+#[path = "v054/arch.rs"]
+mod v054_arch;
+
+#[path = "v054/hooks.rs"]
+mod v054_hooks;

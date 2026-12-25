@@ -25,6 +25,44 @@ pub fn write_project(
     Ok(())
 }
 
+pub fn write_executable_project(
+    root: &Path,
+    path: &Path,
+    contents: &[u8],
+    write_mode: WriteMode<'_>,
+) -> io::Result<()> {
+    let path = project_path(root, path)?;
+    replace_entry(&path, write_mode, |file| {
+        file.write_all(contents)?;
+        #[cfg(unix)]
+        rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(0o755))?;
+        Ok(())
+    })?;
+    crate::gitignore::GitIgnore::invalidate(root);
+    Ok(())
+}
+
+pub fn read_project(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
+    let path = project_path(root, path)?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        use std::io::Read;
+
+        let (parent, name) = open_parent(&path, false)?;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file = File::from(openat(&parent, name, flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err(invalid("destination must be a regular file"));
+        }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        Ok(contents)
+    }
+    #[cfg(not(unix))]
+    fs::read(&path)
+}
+
 pub fn project_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
     let real_root = root.canonicalize()?;
     let relative = if path.is_absolute() {
@@ -96,15 +134,8 @@ fn validate_path(path: &Path, create: bool) -> io::Result<Option<fs::Metadata>> 
 }
 
 #[cfg(unix)]
-fn replace_entry(
-    path: &Path,
-    write_mode: WriteMode<'_>,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    use rustix::fs::{
-        fchmod, linkat, mkdirat, open, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode,
-        OFlags,
-    };
+fn open_parent(path: &Path, create: bool) -> io::Result<(rustix::fd::OwnedFd, &std::ffi::OsStr)> {
+    use rustix::fs::{mkdirat, open, openat, Mode, OFlags};
     use rustix::io::Errno;
 
     let name = path
@@ -119,7 +150,7 @@ fn replace_entry(
         let part = component.as_os_str();
         fd = match openat(&fd, part, directory, Mode::empty()) {
             Ok(child) => child,
-            Err(Errno::NOENT) => {
+            Err(Errno::NOENT) if create => {
                 match mkdirat(&fd, part, Mode::from_raw_mode(0o777)) {
                     Ok(()) | Err(Errno::EXIST) => {}
                     Err(err) => return Err(err.into()),
@@ -129,6 +160,22 @@ fn replace_entry(
             Err(err) => return Err(err.into()),
         };
     }
+
+    Ok((fd, name))
+}
+
+#[cfg(unix)]
+fn replace_entry(
+    path: &Path,
+    write_mode: WriteMode<'_>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::{
+        fchmod, linkat, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags,
+    };
+    use rustix::io::Errno;
+
+    let (fd, name) = open_parent(path, true)?;
 
     let mode = || match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => {

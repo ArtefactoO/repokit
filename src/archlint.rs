@@ -2,9 +2,10 @@ use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::deps::DepGraph;
 use crate::gitdiff::Changes;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use regex::Regex;
 use std::fs;
 use std::path::Path;
+
+mod rules;
 
 #[derive(Debug)]
 pub struct ArchViolation {
@@ -23,99 +24,28 @@ pub fn collect_arch_violations(
     base: Option<&str>,
     frontend_dirs: &[String],
 ) -> Result<Vec<ArchViolation>, String> {
-    let mut violations = Vec::new();
-
-    for rule in &cfg.rules {
-        let from_set = build_globset(&rule.from)?;
-        let allow_set = build_globset(&rule.allow_files)?;
-
-        if !rule.forbid_imports.is_empty() {
-            let forbid_set = build_globset(&rule.forbid_imports)?;
-            for imp in &deps.file_imports {
-                if !(from_set.is_match(&imp.file) || from_set.is_match(&imp.from_module)) {
-                    continue;
-                }
-                if allow_set.is_match(&imp.file) {
-                    continue;
-                }
-                if forbid_set.is_match(&imp.target_module) {
-                    violations.push(ArchViolation {
-                        rule: rule.name.clone(),
-                        file: imp.file.clone(),
-                        line: imp.line,
-                        detail: format!("forbidden import `{}`", imp.target_module),
-                        reason: rule.reason.clone(),
-                    });
-                }
-            }
-        }
-
-        if let Some(pat) = &rule.forbid_pattern {
-            let ignore = crate::gitignore::GitIgnore::for_root(root);
-            let re = Regex::new(pat)
-                .map_err(|e| format!("invalid arch_lint regex in rule `{}`: {e}", rule.name))?;
-            for inc in &codemap_cfg.include_dirs {
-                let base = root.join(inc);
-                if !base.exists() {
-                    continue;
-                }
-                for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-                    if !entry.file_type().is_file() {
-                        continue;
-                    }
-                    let Ok(rel_path) = entry.path().strip_prefix(root) else {
-                        continue;
-                    };
-                    let rel = rel_path.to_string_lossy().replace('\\', "/");
-                    if codemap_cfg
-                        .exclude_patterns
-                        .iter()
-                        .any(|p| rel.contains(p.as_str()))
-                    {
-                        continue;
-                    }
-                    if !from_set.is_match(&rel) || allow_set.is_match(&rel) {
-                        continue;
-                    }
-                    let Ok(src) = fs::read_to_string(entry.path()) else {
-                        continue;
-                    };
-                    let secrets = crate::seclint::secret_ranges(&src);
-                    let mut offset = 0;
-                    for (idx, raw_line) in src.split_inclusive('\n').enumerate() {
-                        let start = offset;
-                        offset += raw_line.len();
-                        let line = raw_line
-                            .strip_suffix('\n')
-                            .map_or(raw_line, |line| line.strip_suffix('\r').unwrap_or(line));
-                        if line.contains("arch-ok") {
-                            continue;
-                        }
-                        if let Some(m) = re.find(line) {
-                            let absolute = start + m.start()..start + m.end();
-                            let next =
-                                secrets.partition_point(|secret| secret.end <= absolute.start);
-                            let sensitive = secrets
-                                .get(next)
-                                .is_some_and(|secret| secret.start < absolute.end);
-                            let excerpt = if sensitive {
-                                "[REDACTED_SECRET]"
-                            } else {
-                                m.as_str()
-                            };
-                            violations.push(ArchViolation {
-                                rule: rule.name.clone(),
-                                file: rel.clone(),
-                                line: idx + 1,
-                                detail: format!("forbidden pattern `{excerpt}`"),
-                                reason: rule.reason.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let comments_changed = cfg.comments.as_ref().is_some_and(|c| c.only_changed);
+    let comments_base = base.or(cfg
+        .comments
+        .as_ref()
+        .and_then(|c| c.only_changed_base.as_deref()));
+    let sql_changed = cfg.sql_safety.as_ref().is_some_and(|s| s.only_changed);
+    let hygiene_changed = cfg
+        .test_hygiene
+        .as_ref()
+        .is_some_and(|h| h.forbid_fixed_sleep && h.only_changed);
+    let security_changed = cfg.security.as_ref().is_some_and(|s| s.only_changed);
+    let rules_changed = cfg.rules.iter().any(|rule| {
+        rule.only_changed && (rule.forbid_pattern.is_some() || !rule.forbid_imports.is_empty())
+    });
+    let changes = (rules_changed
+        || sql_changed
+        || hygiene_changed
+        || security_changed
+        || (comments_changed && comments_base == base))
+        .then(|| Changes::collect(root, base))
+        .transpose()?;
+    let mut violations = rules::check(root, &cfg.rules, codemap_cfg, deps, changes.as_ref())?;
 
     // God-file size budget check with per-file ratchet (allow_max)
     if let Some(fs_cfg) = &cfg.file_size {
@@ -181,23 +111,6 @@ pub fn collect_arch_violations(
         }
     }
 
-    let comments_changed = cfg.comments.as_ref().is_some_and(|c| c.only_changed);
-    let comments_base = base.or(cfg
-        .comments
-        .as_ref()
-        .and_then(|c| c.only_changed_base.as_deref()));
-    let sql_changed = cfg.sql_safety.as_ref().is_some_and(|s| s.only_changed);
-    let hygiene_changed = cfg
-        .test_hygiene
-        .as_ref()
-        .is_some_and(|h| h.forbid_fixed_sleep && h.only_changed);
-    let security_changed = cfg.security.as_ref().is_some_and(|s| s.only_changed);
-    let changes = (sql_changed
-        || hygiene_changed
-        || security_changed
-        || (comments_changed && comments_base == base))
-        .then(|| Changes::collect(root, base))
-        .transpose()?;
     if let Some(c_cfg) = &cfg.comments {
         let separate = (comments_changed && comments_base != base)
             .then(|| Changes::collect(root, comments_base))
@@ -407,45 +320,6 @@ pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ArchRule;
-    use crate::deps::FileImport;
-
-    #[test]
-    fn enforces_forbidden_imports() {
-        let tmp = std::env::temp_dir().join(format!("repokit-arch-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let deps = DepGraph {
-            file_imports: vec![FileImport {
-                file: "internal/agent/reconcile/loop.go".into(),
-                from_module: "internal/agent/reconcile".into(),
-                target_module: "internal/db".into(),
-                line: 12,
-            }],
-            ..Default::default()
-        };
-        let cfg = ArchLintConfig {
-            rules: vec![ArchRule {
-                name: "agent-no-db".into(),
-                from: vec!["internal/agent/**".into()],
-                forbid_imports: vec!["internal/db".into(), "internal/db/**".into()],
-                forbid_pattern: None,
-                allow_files: vec![],
-                reason: "agent runs on router, not DB".into(),
-            }],
-            file_size: None,
-            comments: None,
-            forbid_cycles: false,
-            allow_cycle_modules: vec![],
-            env_sync: None,
-            ..Default::default()
-        };
-        let err =
-            run_arch_lint(&tmp, &cfg, &CodemapConfig::default(), &deps, None, &[]).unwrap_err();
-        assert!(err.contains("1 violation"));
-        let _ = fs::remove_dir_all(&tmp);
-    }
 
     #[test]
     fn enforces_file_size_budget_with_ratchet() {
