@@ -88,7 +88,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/repokit" dist/repokit
           chmod +x dist/repokit
           tar -C dist -czf "repokit-${{ matrix.target }}.tar.gz" repokit
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: repokit-${{ matrix.target }}
           path: repokit-${{ matrix.target }}.tar.gz
@@ -121,7 +121,7 @@ jobs:
             chmod +x dist/repokit
             tar -C dist -czf "repokit-${target}.tar.gz" repokit
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: repokit-macos
           path: |
