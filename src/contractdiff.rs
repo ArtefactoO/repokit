@@ -1,5 +1,5 @@
 use crate::config::CodemapConfig;
-use crate::gitdiff::git;
+use crate::gitdiff::read_at_commit;
 use crate::openapidiff::openapi_diff;
 use crate::sql::{
     self, column_action, column_definition, has_top_level, skip, starts, table, top_level,
@@ -29,18 +29,14 @@ pub fn collect(
         })
         .collect();
     let read = |path: &str| -> Result<_, String> {
-        let old = match base {
-            Some(commit)
-                if !git(
-                    root,
-                    &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
-                )?
-                .is_empty() =>
-            {
-                let bytes = git(root, &["show", &format!("{commit}:./{path}")])?;
-                Some(String::from_utf8(bytes).map_err(|e| format!("{path} at {commit}: {e}"))?)
-            }
-            _ => None,
+        let old = if let Some(commit) = base {
+            read_at_commit(root, commit, path)?
+                .map(|bytes| {
+                    String::from_utf8(bytes).map_err(|e| format!("{path} at {commit}: {e}"))
+                })
+                .transpose()?
+        } else {
+            None
         };
         let new = match fs::read_to_string(root.join(path)) {
             Ok(raw) => Some(raw),

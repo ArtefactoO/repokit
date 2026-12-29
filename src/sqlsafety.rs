@@ -77,6 +77,7 @@ fn lint(file: &str, src: &str, cfg: &SqlSafetyConfig) -> Vec<ArchViolation> {
         }
         let mut add = |rule: &str, detail: String| {
             violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
                 rule: format!("sql-{rule}"),
                 file: file.into(),
                 line: statement.line,

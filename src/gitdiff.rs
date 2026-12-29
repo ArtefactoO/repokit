@@ -23,6 +23,24 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+pub fn is_worktree(root: &Path) -> Result<bool, String> {
+    let probe = || {
+        git(root, &["rev-parse", "--is-inside-work-tree"]).map(|output| output.starts_with(b"true"))
+    };
+    if std::env::var_os("GIT_DIR").is_some() {
+        return probe();
+    }
+    for dir in root.ancestors() {
+        let marker = dir.join(".git");
+        match marker.symlink_metadata() {
+            Ok(_) => return probe(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("cannot inspect {}: {err}", marker.display())),
+        }
+    }
+    Ok(false)
+}
+
 pub fn git_at_checkout(root: &Path) -> Command {
     let mut git = Command::new("git");
     git.current_dir(root);
@@ -227,7 +245,7 @@ pub fn normalized_path(path: &str) -> String {
     repo_path(&path.replace('\\', "/")).to_owned()
 }
 
-pub fn merge_base(root: &Path, base: &str) -> Result<String, String> {
+pub fn resolve_commit(root: &Path, base: &str) -> Result<String, String> {
     let commit = git(
         root,
         &[
@@ -238,8 +256,23 @@ pub fn merge_base(root: &Path, base: &str) -> Result<String, String> {
         ],
     )
     .map_err(|err| format!("cannot resolve base ref {base}: {err}"))?;
-    let hash = String::from_utf8_lossy(&commit);
-    let common = git(root, &["merge-base", hash.trim(), "HEAD"])?;
+    Ok(String::from_utf8_lossy(&commit).trim().to_owned())
+}
+
+pub fn read_at_commit(root: &Path, commit: &str, path: &str) -> Result<Option<Vec<u8>>, String> {
+    let entries = git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+    )?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    git(root, &["show", &format!("{commit}:./{path}"), "--"]).map(Some)
+}
+
+pub fn merge_base(root: &Path, base: &str) -> Result<String, String> {
+    let commit = resolve_commit(root, base)?;
+    let common = git(root, &["merge-base", &commit, "HEAD"])?;
     Ok(String::from_utf8_lossy(&common).trim().to_owned())
 }
 

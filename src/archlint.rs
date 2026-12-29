@@ -1,6 +1,7 @@
 use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::deps::DepGraph;
 use crate::gitdiff::Changes;
+use crate::report::{self, ReportIssue, Severity};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::fs;
 use std::path::Path;
@@ -9,6 +10,7 @@ mod rules;
 
 #[derive(Debug)]
 pub struct ArchViolation {
+    pub severity: Severity,
     pub rule: String,
     pub file: String,
     pub line: usize,
@@ -77,6 +79,7 @@ pub fn collect_arch_violations(
                     let lines = src.lines().count();
                     if lines > ceiling {
                         violations.push(ArchViolation {
+                            severity: crate::report::Severity::Error,
                             rule: "file-size".to_string(),
                             file: rel,
                             line: lines,
@@ -101,6 +104,7 @@ pub fn collect_arch_violations(
                     _ => continue,
                 };
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: "file-size-ratchet".into(),
                     file,
                     line: 1,
@@ -168,6 +172,7 @@ pub fn collect_arch_violations(
                     .find(|imp| imp.from_module == pair[0] && imp.target_module == pair[1])
             });
             violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
                 rule: "module-cycle".to_string(),
                 file: edge.map_or_else(String::new, |imp| imp.file.clone()),
                 line: edge.map_or(1, |imp| imp.line),
@@ -232,7 +237,17 @@ pub fn run_arch_lint(
     }
 
     let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base, frontend_dirs)?;
-    if violations.is_empty() {
+    let warnings = violations
+        .iter()
+        .filter(|issue| issue.severity == Severity::Warn)
+        .count();
+    let errors = violations.len() - warnings;
+    let warning_suffix = report::warning_suffix(warnings);
+    for violation in violations {
+        let issue = ReportIssue::from(violation);
+        eprintln!("{}", crate::seclint::redact(&issue.text()));
+    }
+    if errors == 0 {
         let mut extras = Vec::new();
         if let Some(f) = &cfg.file_size {
             extras.push(format!("file_size<={}", f.max_lines));
@@ -268,16 +283,16 @@ pub fn run_arch_lint(
         } else {
             format!(" + {}", extras.join(" + "))
         };
-        println!("arch-lint: {} rule(s){suffix} ok ✓", cfg.rules.len());
+        println!(
+            "arch-lint: {} rule(s){suffix} ok{warning_suffix} ✓",
+            cfg.rules.len()
+        );
         return Ok(());
     }
 
-    let count = violations.len();
-    for violation in violations {
-        let issue = crate::report::ReportIssue::from(violation);
-        eprintln!("{}", crate::seclint::redact(&issue.text()));
-    }
-    Err(format!("arch-lint found {count} violation(s)"))
+    Err(format!(
+        "arch-lint found {errors} violation(s){warning_suffix}"
+    ))
 }
 
 pub fn file_size_budget(

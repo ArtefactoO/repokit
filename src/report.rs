@@ -1,7 +1,23 @@
 use clap::{Args, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    #[default]
+    Error,
+    Warn,
+}
+
+pub fn warning_suffix(warnings: usize) -> String {
+    if warnings == 0 {
+        String::new()
+    } else {
+        format!("; {warnings} warning(s)")
+    }
+}
 
 #[derive(Clone, Copy, Default, ValueEnum)]
 pub enum Format {
@@ -25,6 +41,7 @@ pub struct Options {
 #[derive(Clone, Debug, Serialize)]
 pub struct ReportIssue {
     pub source: &'static str,
+    pub severity: Severity,
     pub rule: String,
     pub file: String,
     pub line: usize,
@@ -36,6 +53,7 @@ impl From<crate::archlint::ArchViolation> for ReportIssue {
     fn from(issue: crate::archlint::ArchViolation) -> Self {
         Self {
             source: "arch",
+            severity: issue.severity,
             rule: issue.rule,
             file: issue.file,
             line: issue.line,
@@ -58,8 +76,14 @@ impl ReportIssue {
         match self.source {
             "doc" => format!("  [{}] {}: {}", self.rule, self.file, self.detail),
             "codemap" => format!("repokit: {}", self.detail),
-            _ => format!(
-                "  [arch:{}] {}:{}: {}",
+            source => format!(
+                "  {}[{}:{}] {}:{}: {}",
+                if self.severity == Severity::Warn {
+                    "[warn]"
+                } else {
+                    ""
+                },
+                source,
                 self.rule,
                 self.file,
                 self.line,
@@ -119,25 +143,35 @@ impl Options {
                 issue
             })
             .collect();
+        let warnings = warning_count(&issues);
+        let errors = issues.len() - warnings;
+        let counts = if warnings == 0 {
+            format!("{errors} issue(s)")
+        } else {
+            format!("{errors} error(s){}", warning_suffix(warnings))
+        };
         let report = render(self.format, &issues, statuses)?;
         if let Some(path) = &self.report_out {
             crate::atomicfile::write_report(path, report.as_bytes())
                 .map_err(|e| format!("cannot write report {}: {e}", path.display()))?;
-            let status = format!(
-                "{command}: {} issue(s); report written to {}",
-                issues.len(),
-                path.display()
-            );
+            let status = format!("{command}: {counts}; report written to {}", path.display());
             println!("{}", crate::seclint::redact(&status));
         } else {
             print!("{report}");
         }
-        if issues.is_empty() {
+        if errors == 0 {
             Ok(())
         } else {
-            Err(format!("{command} found {} issue(s)", issues.len()))
+            Err(format!("{command} found {counts}"))
         }
     }
+}
+
+pub fn warning_count(issues: &[ReportIssue]) -> usize {
+    issues
+        .iter()
+        .filter(|issue| issue.severity == Severity::Warn)
+        .count()
 }
 
 fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result<String, String> {
@@ -153,8 +187,12 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
             }
         }
         Format::Json => {
+            let warnings = warning_count(issues);
             output = json(&serde_json::json!({
-                "ok": issues.is_empty(), "count": issues.len(), "issues": issues
+                "ok": issues.len() == warnings,
+                "count": issues.len(),
+                "warnings": warnings,
+                "issues": issues
             }))?;
         }
         Format::Github => {
@@ -162,7 +200,12 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
                 let title = format!("{}:{}", issue.source, issue.rule);
                 writeln!(
                     output,
-                    "::error file={},line={},title={}::{}",
+                    "::{} file={},line={},title={}::{}",
+                    if issue.severity == Severity::Warn {
+                        "warning"
+                    } else {
+                        "error"
+                    },
                     escape(&issue.file, true),
                     issue.line.max(1),
                     escape(&title, true),
@@ -185,7 +228,7 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
                     "description": format!("[{}:{}] {}", issue.source, issue.rule, issue.message()),
                     "check_name": name,
                     "fingerprint": fingerprint(&key),
-                    "severity": "major",
+                    "severity": if issue.severity == Severity::Warn { "minor" } else { "major" },
                     "location": { "path": issue.file, "lines": { "begin": issue.line.max(1) } }
                 })
             }).collect();
@@ -228,6 +271,7 @@ mod tests {
     fn report_encodes_all_formats() {
         let issue = ReportIssue {
             source: "arch",
+            severity: Severity::Error,
             rule: "rule:,\n".into(),
             file: "a%,:\r\nb.ts".into(),
             line: 0,
@@ -241,6 +285,8 @@ mod tests {
         let json = parse(Format::Json);
         assert_eq!(json["ok"], false);
         assert_eq!(json["count"], 1);
+        assert_eq!(json["warnings"], 0);
+        assert_eq!(json["issues"][0]["severity"], "error");
         assert_eq!(json["issues"][0]["line"], 0);
         let gitlab = parse(Format::Gitlab);
         assert_eq!(gitlab[0]["location"]["path"], issue.file);

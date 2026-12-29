@@ -118,6 +118,7 @@ pub fn check(
         .into_iter()
         .filter(|(_, _, key, _)| !defined.contains(key) && !cfg.allow_keys.contains(key))
         .map(|(file, line, _, key)| ArchViolation {
+            severity: crate::report::Severity::Error,
             rule: "query-key-orphan".into(),
             file,
             line,

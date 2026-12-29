@@ -1042,3 +1042,6 @@ mod v054_arch;
 
 #[path = "v054/hooks.rs"]
 mod v054_hooks;
+
+#[path = "v055/reports.rs"]
+mod v055_reports;

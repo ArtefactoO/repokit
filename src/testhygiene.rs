@@ -105,6 +105,7 @@ pub fn check(
                 continue;
             }
             violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
                 rule: "fixed-test-sleep".into(),
                 file: file.clone(),
                 line,

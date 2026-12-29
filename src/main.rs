@@ -24,6 +24,7 @@ mod init;
 mod openapidiff;
 mod querykeys;
 mod ratchet;
+mod releasenotes;
 mod report;
 mod routeguards;
 mod seclint;
@@ -291,7 +292,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
             } else {
                 let issues = arch_issues(&root, &cfg, &dep_graph, base)?;
-                let status = format!("arch-lint: {} violation(s)", issues.len());
+                let status = arch_status(&issues);
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
         }
@@ -424,8 +425,9 @@ fn run_checks(
         ));
         issues.extend(docs);
         let arch = arch_issues(root, cfg, &deps, base)?;
-        statuses.push(format!("arch-lint: {} violation(s)", arch.len()));
+        statuses.push(arch_status(&arch));
         issues.extend(arch);
+        issues.extend(releasenotes::check(root, cfg, base)?);
         options.report.emit(root, command, &issues, &statuses)?;
         return Ok(rendered);
     }
@@ -457,10 +459,25 @@ fn run_checks(
         eprintln!("repokit: {}", seclint::redact(&error));
         failed.push("arch-lint");
     }
+    if let Some(issue) = releasenotes::check(root, cfg, base)? {
+        eprintln!("{}", seclint::redact(&issue.text()));
+        if issue.severity == report::Severity::Error {
+            failed.push("release-notes");
+        }
+    }
     if failed.is_empty() {
         return Ok(rendered);
     }
     Err(format!("{command} failed: {}", failed.join(", ")))
+}
+
+fn arch_status(issues: &[report::ReportIssue]) -> String {
+    let warnings = report::warning_count(issues);
+    format!(
+        "arch-lint: {} violation(s){}",
+        issues.len() - warnings,
+        report::warning_suffix(warnings)
+    )
 }
 
 fn arch_issues(

@@ -87,6 +87,7 @@ fn check_with_scan(
             let from_file = from.is_match(file);
             let mut add = |line, detail| {
                 violations.push(ArchViolation {
+                    severity: rule.severity,
                     rule: rule.name.clone(),
                     file: file.clone(),
                     line,
@@ -141,6 +142,7 @@ fn check_with_scan(
                 if let Some(src) = read(file) {
                     check_pattern(re, &src, |line, detail| {
                         patterns.push(ArchViolation {
+                            severity: rule.severity,
                             rule: rule.name.clone(),
                             file: file.clone(),
                             line,

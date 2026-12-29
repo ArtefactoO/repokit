@@ -252,6 +252,7 @@ impl CommentContext<'_> {
         let changed = |line| self.changes.is_none_or(|c| c.line_changed(self.file, line));
         let mut add = |line, rule: &str, detail, reason: &str| {
             violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
                 rule: rule.into(),
                 file: self.file.into(),
                 line,
