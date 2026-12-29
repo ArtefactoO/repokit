@@ -406,6 +406,7 @@ pub fn codemap_status(
         let existing = fs::read_to_string(&out_path).unwrap_or_default();
         if existing != rendered {
             return Ok(Err(crate::report::ReportIssue {
+                severity: crate::report::Severity::Error,
                 source: "codemap",
                 rule: "stale".into(),
                 file: out_rel.into(),

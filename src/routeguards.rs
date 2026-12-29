@@ -165,6 +165,7 @@ pub fn check(
                 }
 
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: format!("route-guard:{}", rule.name),
                     file: file.clone(),
                     line,

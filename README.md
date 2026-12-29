@@ -8,7 +8,7 @@ The `scripts/repokit` wrapper downloads the pinned binary for your OS and archit
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.4/wrapper/repokit -o scripts/repokit
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.5/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
 ./scripts/repokit init
 ./scripts/repokit audit
@@ -22,8 +22,8 @@ chmod +x scripts/repokit
 | Command | What it does |
 |---|---|
 | `repokit codemap [--check]` | Generate or verify CODEMAP.md. |
-| `repokit check [--fix] [--base <ref>]` | Verify CODEMAP.md and run doc-lint and arch-lint. With `--fix`, regenerate the map as in `sync`. |
-| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run doc-lint and arch-lint. With `--ratchet`, tighten file-size allowances after writing the map. |
+| `repokit check [--fix] [--base <ref>]` | Verify CODEMAP.md and run doc-lint, arch-lint and configured release-note checks. With `--fix`, regenerate the map as in `sync`. |
+| `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run the same checks as `check`. With `--ratchet`, tighten file-size allowances after writing the map. |
 | `repokit install-hooks [--sync] [--force]` | Install a Git pre-commit hook that runs `check`, or runs `sync` and stages the map after success. |
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
 | `repokit arch-lint [--base <ref>]` | Run the configured architectural checks. |
@@ -45,7 +45,7 @@ The default hook runs read-only `check` and blocks a commit if the map is stale 
 
 The report formats and affected test targets require repokit v0.5.0 or later. Check the version used by your pinned wrapper.
 
-`check`, `doc-lint`, `arch-lint` and `sync` accept `--format text|json|github|gitlab`. The default is the human-readable `text` output. JSON returns `ok`, `count` and `issues`. GitHub mode emits Actions error annotations, and GitLab mode emits a Code Quality JSON array with stable fingerprints. Violations cause a nonzero exit in every format.
+`check`, `doc-lint`, `arch-lint` and `sync` accept `--format text|json|github|gitlab`. The default is the human-readable `text` output. JSON returns `ok`, the total `count`, `warnings` and `issues` with a `severity` on each issue. GitHub mode emits Actions error and warning annotations, and GitLab mode emits a Code Quality JSON array with stable fingerprints and `major` or `minor` severity. Errors cause a nonzero exit in every format. Warnings are advisory.
 
 Use `--report-out <path>` to atomically replace a report file and print a short summary to standard output. Without that option, machine-readable reports go to standard output.
 
@@ -61,7 +61,7 @@ Unrecognized keys in `.repokit.toml`, including nested settings, are configurati
 
 **Audit.** Set `audit.allow_orphan_modules = ["tools/importer"]` to omit selected directories from the orphan-module recommendation. Entries match exact normalized paths from the repository root and must omit parent traversal. Cycle and impact analysis still includes those modules.
 
-**Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
+**Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. Rules default to `severity = "error"`. Set `severity = "warn"` on a rule to report its findings without failing the check. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
 
 Rules default to `scope = "code"`, which scans `codemap.include_dirs` and honors `codemap.exclude_patterns`. Use `scope = "repo"` to scan from the repository root, including docs, configuration and source files excluded from the code map. Both scopes respect Git ignores and skip symlinks. Use `from` and `allow_files` to select the paths checked by each rule.
 
@@ -88,6 +88,24 @@ For infrastructure literals, `forbid_hardcoded_dsn` flags connection strings and
 **Route guards.** Each `[[arch_lint.route_guards]]` rule provides a `name`, `files` globs, a `route_pattern` regex with the route in group 1, and `require_any` patterns. The check looks for at least one guard within the registration or handler, including a named handler in the same file when it can resolve it. Use optional capture group 2 in `route_pattern` to identify a handler argument explicitly when registration takes trailing options. Set `window_lines` to change the default 50-line limit. Use `allow_routes` globs or a `guard-ok` or `arch-ok` comment on the registration to exempt a route. See the [Go](examples/go-ts.toml) and [FastAPI](examples/python-tsx.toml) examples.
 
 For architecture rules, comments, SQL, test hygiene and security, `only_changed = true` restricts the check to current Git changes. Comments are checked on added or edited lines. Architecture rules, SQL, test hygiene and security scan the relevant contents of each changed file. `arch-lint`, `check` and `sync` accept `--base <ref>` (alias `--changed-base`) to include committed changes since the merge base. Staged, unstaged and untracked changes are included. Without a base, the checks use worktree changes against HEAD. A comment-specific default can be set with `arch_lint.comments.only_changed_base`.
+
+## Release notes
+
+Add `[release_notes]` to validate release notes during `check`, `sync` and the Git pre-commit and agent Stop hooks. Omit the section or set `enabled = false` to disable the check.
+
+```toml
+[release_notes]
+path = "src/release-notes.json"
+locales = ["ru", "en"]
+require_on_change = true
+ignore_paths = ["docs/**"]
+missing_behavior = "warn"
+severity = "error"
+```
+
+The example shows the defaults except for `ignore_paths`, which defaults to an empty list. The file is a JSON array with a unique kebab-case `id`, a calendar `date` in YYYY-MM-DD format and an optional `version` in each entry. Configure at least one locale and provide nonempty text for each one. Within an entry, use either a string for every locale or arrays of the same length for every locale, and provide different text for each locale.
+
+When significant files change, add an entry with both a new ID and new localized text. The check compares notes with HEAD for worktree changes or the given ref when using `--base`. It ignores the notes file, the generated code map and paths matching `ignore_paths` when deciding whether changes require an entry. Set `require_on_change = false` to validate the file alone. Use `severity = "warn"` for advisory schema and entry findings, or `missing_behavior = "error"` to require the file.
 
 ## CODEMAP.md merge driver
 
@@ -166,7 +184,7 @@ The examples include committed changes for rules using `only_changed = true`. Fo
 
 ## Agent integration
 
-`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh generated CODEMAP.md and run doc-lint and arch-lint when the worktree has changed. A handwritten map is preserved and reported as a conflict. For policy violations, Claude and Codex receive `{"decision":"block","reason":"…"}` on stdout with exit code 0. Antigravity receives `{"decision":"continue","reason":"…"}`. Preflight errors use a nonzero exit code for Claude and Codex and a continuation response for Antigravity. Audit lists missing Stop hooks and checks that any referenced repository wrapper is present and executable on Unix.
+`repokit init` installs Stop hooks for Antigravity (`.agents/hooks.json`), Claude Code (`.claude/settings.json`) and Codex (`.codex/hooks.json`). They call `repokit hook-stop --format agy|claude|codex --sync` to refresh generated CODEMAP.md and run the configured checks when the worktree has changed. A handwritten map is preserved and reported as a conflict. For policy violations, Claude and Codex receive `{"decision":"block","reason":"…"}` on stdout with exit code 0. Antigravity receives `{"decision":"continue","reason":"…"}`. Preflight errors use a nonzero exit code for Claude and Codex and a continuation response for Antigravity. Audit lists missing Stop hooks and checks that any referenced repository wrapper is present and executable on Unix.
 
 Add these pointers to your repository's `AGENTS.md`:
 

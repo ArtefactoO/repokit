@@ -126,6 +126,7 @@ pub fn check_env_sync(
                         }
                         if reported.insert((rel.clone(), var.to_string())) {
                             violations.push(ArchViolation {
+                                severity: crate::report::Severity::Error,
                                 rule: "env-sync".to_string(),
                                 file: rel.clone(),
                                 line: idx + 1,

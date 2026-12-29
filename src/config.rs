@@ -1,3 +1,5 @@
+use crate::releasenotes::ReleaseNotesConfig;
+use crate::report::Severity;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,6 +23,8 @@ pub struct Config {
     pub impact: ImpactConfig,
     #[serde(default)]
     pub doctor: DoctorConfig,
+    #[serde(default)]
+    pub release_notes: Option<ReleaseNotesConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -289,6 +293,8 @@ pub struct FileSizeConfig {
 #[serde(deny_unknown_fields)]
 pub struct ArchRule {
     pub name: String,
+    #[serde(default)]
+    pub severity: Severity,
     pub from: Vec<String>,
     #[serde(default)]
     pub scope: RuleScope,
@@ -449,6 +455,14 @@ pub fn parse_config(raw: &str) -> Result<Config, String> {
     for owner in &config.impact.doc_owners {
         crate::archlint::build_globset(&owner.paths)
             .map_err(|err| format!("impact.doc_owners: {err}"))?;
+    }
+    if let Some(notes) = &mut config.release_notes {
+        if notes.enabled && notes.locales.is_empty() {
+            return Err("release_notes.locales must contain at least one locale".into());
+        }
+        notes.path = crate::gitdiff::normalized_path(&notes.path);
+        crate::archlint::build_globset(&notes.ignore_paths)
+            .map_err(|err| format!("release_notes.ignore_paths: {err}"))?;
     }
     Ok(config)
 }

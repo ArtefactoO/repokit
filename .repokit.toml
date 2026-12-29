@@ -15,7 +15,7 @@ strict_ratchet = true
 [arch_lint.file_size.allow_max]
 "src/indexer.rs" = 785
 "src/openapidiff.rs" = 1040
-"src/seclint.rs" = 1264
+"src/seclint.rs" = 1267
 
 [arch_lint.security]
 forbid_secrets = true

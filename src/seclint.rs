@@ -827,6 +827,7 @@ fn infrastructure_violations(
             let position = range.start + offset;
             if !source.escaped_at(text, position, range.clone(), &["sec-ok", "arch-ok"]) {
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: rule.into(),
                     file: file.into(),
                     line: source.line(position),
@@ -997,6 +998,7 @@ pub fn check(
                     continue;
                 }
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: "hardcoded-secret".into(),
                     file: file.clone(),
                     line: starts.partition_point(|start| *start <= range.start),
@@ -1026,6 +1028,7 @@ pub fn check(
                     continue;
                 }
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: rule.name.into(),
                     file: file.clone(),
                     line: source.line(hit.position),

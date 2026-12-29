@@ -73,6 +73,7 @@ pub fn check(
             }
             let key = if *secret { "[REDACTED_SECRET]" } else { key };
             violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
                 rule: format!("enum-sync:{}", rule.name),
                 file: target_path.into(),
                 line: 1,
@@ -104,6 +105,7 @@ pub fn check(
             for (name, (line, secret)) in extra {
                 let name = if secret { "[REDACTED_SECRET]" } else { name };
                 violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
                     rule: format!("enum-sync:{}", rule.name),
                     file: target_path.into(),
                     line,

@@ -89,6 +89,7 @@ fn duplicate(dup: &FnOccurrence, first: &FnOccurrence, similarity: Option<f64>) 
         |score| format!("is {:.0}% similar to", score * 100.0),
     );
     ArchViolation {
+        severity: crate::report::Severity::Error,
         rule: "duplicate-fn".into(),
         file: dup.file.clone(),
         line: dup.line,

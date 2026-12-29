@@ -42,6 +42,7 @@ pub fn collect_doc_lint_issues(
             .unwrap_or_default();
         let Ok(content) = fs::read_to_string(path) else {
             issues.push(ReportIssue {
+                severity: crate::report::Severity::Error,
                 source: "doc",
                 reason: String::new(),
                 file: rel,
@@ -72,6 +73,7 @@ pub fn collect_doc_lint_issues(
             };
             if let Some(limit) = limit.filter(|&limit| line_count > limit) {
                 issues.push(ReportIssue {
+                    severity: crate::report::Severity::Error,
                     source: "doc",
                     reason: String::new(),
                     file: name.clone(),
@@ -91,6 +93,7 @@ pub fn collect_doc_lint_issues(
                 let normalized = anchor.split('(').next().unwrap_or(&anchor).trim();
                 if !normalized.is_empty() && !index.symbol_names.contains(normalized) {
                     issues.push(ReportIssue {
+                        severity: crate::report::Severity::Error,
                         source: "doc",
                         reason: String::new(),
                         file: rel.clone(),
@@ -129,6 +132,7 @@ pub fn collect_doc_lint_issues(
             if cfg.doc_lint.forbid_line_refs && !line.contains(LINE_REF_ESCAPE) {
                 for m in line_ref_re.find_iter(line) {
                     issues.push(ReportIssue {
+                            severity: crate::report::Severity::Error,
                             source: "doc",
                             reason: String::new(),
                         file: rel.clone(),
@@ -176,6 +180,7 @@ pub fn collect_doc_lint_issues(
                     let resolved = path.parent().unwrap_or(root).join(path_part);
                     if !resolved.exists() {
                         issues.push(ReportIssue {
+                            severity: crate::report::Severity::Error,
                             source: "doc",
                             reason: String::new(),
                             file: rel.clone(),
@@ -198,6 +203,7 @@ pub fn collect_doc_lint_issues(
                             path.parent().is_some_and(|p| p.join(candidate).exists());
                         if !exists_from_root && !exists_from_doc {
                             issues.push(ReportIssue {
+                                severity: crate::report::Severity::Error,
                                 source: "doc",
                                 reason: String::new(),
                                 file: rel.clone(),
@@ -477,6 +483,7 @@ mod tests {
             audit: Default::default(),
             impact: Default::default(),
             doctor: Default::default(),
+            release_notes: None,
         };
         let idx = crate::indexer::build_index(&tmp, &cfg.codemap).unwrap();
         let err = run_doc_lint(&tmp, &cfg, &idx).unwrap_err();

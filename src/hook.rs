@@ -5,6 +5,7 @@ pub use install::install;
 use crate::archlint::collect_arch_violations;
 use crate::codemap::render_codemap;
 use crate::doclint::collect_doc_lint_issues;
+use crate::report::{ReportIssue, Severity};
 use crate::{config, deps, indexer};
 use serde::Deserialize;
 use serde_json::json;
@@ -183,11 +184,17 @@ fn collect_stop_issues(
         }
         Err(err) => return Err(err),
     };
-    for v in arch_violations {
-        details.push(format!(
-            "[arch:{}] {}:{}: {}",
-            v.rule, v.file, v.line, v.detail
-        ));
+    for issue in arch_violations
+        .into_iter()
+        .map(ReportIssue::from)
+        .chain(crate::releasenotes::check(&root, &cfg, None)?)
+    {
+        let text = issue.text();
+        if issue.severity == Severity::Warn {
+            eprintln!("{}", crate::seclint::redact(&text));
+        } else {
+            details.push(text.trim_start().to_owned());
+        }
     }
 
     Ok(details)
