@@ -629,7 +629,11 @@ include_dirs = ["src/./node_modules/package", "src/target/debug", "src/allowed"]
 
 #[test]
 fn documented_ci_examples_supply_a_base_and_enable_full_scans_explicitly() {
-    let docs = include_str!("../../README.md");
+    let docs = concat!(
+        include_str!("../../README.md"),
+        "\n",
+        include_str!("../../docs/reference.md"),
+    );
     assert!(docs.contains("fetch-depth: 0") && docs.contains("pull_request.base.sha"));
     assert!(docs.contains("GIT_DEPTH: \"0\"") && docs.contains("CI_MERGE_REQUEST_DIFF_BASE_SHA"));
     assert!(docs.contains("apk add --no-cache curl git tar"));
