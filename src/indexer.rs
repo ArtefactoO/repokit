@@ -102,7 +102,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
             };
-            if is_excluded(&rel, &cfg.exclude_patterns) {
+            if cfg.excludes(&rel) {
                 continue;
             }
             let Some(lang) = detect_lang(path) else {
@@ -252,15 +252,6 @@ fn lang_for_ext(ext: &str) -> Option<Lang> {
         "rs" => Some(Lang::Rust),
         _ => None,
     }
-}
-
-fn is_excluded(rel: &str, patterns: &[String]) -> bool {
-    for pat in patterns {
-        if rel.contains(pat.as_str()) {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn language_for_ext(ext: &str) -> Option<tree_sitter::Language> {

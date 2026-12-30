@@ -35,13 +35,13 @@ fn check_with_scan(
     let repo_files = || repo.get_or_init(|| scan(&[".".into()]));
     let code_files = || {
         if codemap.include_dirs.as_slice() == ["."] {
-            if codemap.exclude_patterns.is_empty() {
+            if codemap.exclude_patterns.is_empty() && codemap.exclude_dirs.is_empty() {
                 return repo_files();
             }
             return code.get_or_init(|| {
                 repo_files()
                     .iter()
-                    .filter(|file| !deps::excluded(file, codemap))
+                    .filter(|file| !codemap.excludes(file))
                     .cloned()
                     .collect()
             });
@@ -49,7 +49,7 @@ fn check_with_scan(
         code.get_or_init(|| {
             scan(&codemap.include_dirs)
                 .into_iter()
-                .filter(|file| !deps::excluded(file, codemap))
+                .filter(|file| !codemap.excludes(file))
                 .collect()
         })
     };
@@ -57,6 +57,8 @@ fn check_with_scan(
     let read = |file: &str| fs::read_to_string(root.join(file)).ok();
     let mut parsed = BTreeMap::new();
     let mut violations = Vec::new();
+    let canonical_root = OnceCell::new();
+    let mut canonical_imports = BTreeMap::new();
 
     for rule in rules {
         let from = build_globset(&rule.from)?;
@@ -120,13 +122,28 @@ fn check_with_scan(
                         .find(|(_, target)| {
                             resolver.is_graph_target(file, target) && forbid.is_match(target)
                         })
-                        .map(|(line, target)| (*line, target))
+                        .map(|(line, target)| (*line, target.as_str()))
                         .or_else(|| {
                             import
                                 .relative
                                 .iter()
                                 .chain(&import.specs)
                                 .find(|target| forbid.is_match(target))
+                                .map(|target| (import.line, target.as_str()))
+                        })
+                        .or_else(|| {
+                            let relative = import.relative.as_deref()?;
+                            let canonical = canonical_imports
+                                .entry(relative.to_owned())
+                                .or_insert_with(|| {
+                                    let root = canonical_root
+                                        .get_or_init(|| root.canonicalize().ok())
+                                        .as_deref()?;
+                                    canonical_import(root, Path::new(relative))
+                                });
+                            canonical
+                                .as_deref()
+                                .filter(|target| forbid.is_match(target))
                                 .map(|target| (import.line, target))
                         });
                     if let Some((line, target)) = matched {
@@ -156,6 +173,23 @@ fn check_with_scan(
         violations.extend(patterns);
     }
     Ok(violations)
+}
+
+fn canonical_import(root: &Path, relative: &Path) -> Option<String> {
+    // Extensionless imports may have no entry at the full path.
+    for prefix in relative.ancestors() {
+        if let Ok(actual) = root.join(prefix).canonicalize() {
+            let actual = actual.strip_prefix(root).ok()?;
+            let suffix = relative.strip_prefix(prefix).ok()?;
+            let canonical = if suffix.as_os_str().is_empty() {
+                actual.to_owned()
+            } else {
+                actual.join(suffix)
+            };
+            return canonical.to_str().map(crate::gitdiff::normalized_path);
+        }
+    }
+    None
 }
 
 fn check_pattern(re: &Regex, src: &str, mut add: impl FnMut(usize, String)) {

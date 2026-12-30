@@ -1,6 +1,9 @@
+use crate::{onboarding, sources};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+const APP_SOURCES: &[&str] = &["src", "web/src", "ui/src", "frontend/src"];
 
 pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     let project_name = root
@@ -26,6 +29,8 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     }
     if include_dirs.is_empty() {
         include_dirs.push(".".to_string());
+    } else if root.join("ui/src").is_dir() {
+        include_dirs.push("ui/src".to_string());
     }
 
     let has_go = root.join("go.mod").is_file();
@@ -48,6 +53,28 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     let package_json = ["web/package.json", "package.json"]
         .into_iter()
         .find(|p| root.join(p).is_file());
+
+    let dev_mocks: Vec<_> = [
+        "dev-mock",
+        "web/dev-mock",
+        "ui/dev-mock",
+        "frontend/dev-mock",
+    ]
+    .into_iter()
+    .filter_map(|dir| detected_directory(root, dir))
+    .collect();
+    let source_roots: Vec<_> = APP_SOURCES
+        .iter()
+        .filter(|dir| fs::symlink_metadata(root.join(dir)).is_ok_and(|info| info.is_dir()))
+        .map(|dir| (*dir).to_owned())
+        .collect();
+    let cfg_path = root.join(".repokit.toml");
+    let agents_path = root.join("AGENTS.md");
+    let tours = if force || !cfg_path.exists() || !agents_path.exists() {
+        detect_tours(root, &source_roots)?
+    } else {
+        Tours::default()
+    };
 
     // 1. Write .repokit.toml
     let check_destination = |file: &str| {
@@ -72,7 +99,6 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
     ] {
         check_destination(file)?;
     }
-    let cfg_path = root.join(".repokit.toml");
     if !cfg_path.exists() || force {
         let mut toml = String::new();
         let _ = writeln!(toml, "[project]");
@@ -88,10 +114,24 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(toml, "include_dirs = [{dirs_list}]");
-        let _ = writeln!(
-            toml,
-            "exclude_patterns = [\"_test.go\", \".test.ts\", \".test.tsx\", \"_test.py\", \"__tests__\", \"testdata\", \"schema.d.ts\", \"fonts\"]"
-        );
+        let excludes = [
+            "_test.go",
+            ".test.ts",
+            ".test.tsx",
+            "_test.py",
+            "__tests__",
+            "testdata",
+            "schema.d.ts",
+            "fonts",
+        ];
+        let _ = writeln!(toml, "exclude_patterns = {}", strings(excludes));
+        if !dev_mocks.is_empty() {
+            let _ = writeln!(
+                toml,
+                "exclude_dirs = {}",
+                strings(dev_mocks.iter().cloned())
+            );
+        }
         if let Some(v) = openapi {
             let _ = writeln!(toml, "openapi = \"{v}\"");
         }
@@ -231,6 +271,33 @@ forbid_index_without_concurrently = true
             );
         }
 
+        if !dev_mocks.is_empty() {
+            let from = strings(APP_SOURCES.iter().map(|dir| format!("{dir}/**")));
+            let targets = strings(
+                dev_mocks
+                    .iter()
+                    .flat_map(|dir| [dir.to_string(), format!("{dir}/**")]),
+            );
+            let _ = writeln!(
+                toml,
+                "[[arch_lint.rules]]\nname = \"no-dev-mock-imports\"\nfrom = {from}\nforbid_imports = {targets}\nreason = \"application code must stay independent of development mocks\"\n"
+            );
+        }
+
+        if tours.detected {
+            let enabled = !tours.config_paths.is_empty();
+            let paths = strings(tours.config_paths.iter().cloned());
+            let roots = strings(source_roots.iter().cloned());
+            let _ = writeln!(
+                toml,
+                "[onboarding_tours]\nenabled = {enabled}\nconfig_paths = {paths}\nsource_roots = {roots}\n"
+            );
+        } else {
+            toml.push_str(
+                "# [onboarding_tours]\n# enabled = true\n# config_paths = [\"web/src/onboarding.ts\"]\n# source_roots = [\"web/src\"]\n\n",
+            );
+        }
+
         if has_go {
             let _ = writeln!(
                 toml,
@@ -251,15 +318,24 @@ forbid_index_without_concurrently = true
     }
 
     // 2. Write AGENTS.md skeleton if missing
-    let agents_path = root.join("AGENTS.md");
     if !agents_path.exists() {
         let readme = if root.join("README.md").is_file() {
             "- Setup and commands: [README.md](README.md).\n"
         } else {
             ""
         };
+        let mock_rule = if dev_mocks.is_empty() {
+            ""
+        } else {
+            "- When changing the API, update dev-mock/ and run the contract tests.\n"
+        };
+        let tour_rule = if tours.detected {
+            "- When changing the UI, update onboarding targets and messages.\n"
+        } else {
+            ""
+        };
         let skeleton = format!(
-            "# {project_name} — Agent Guide\n\n## Start Here\n\n- Start with [docs/CODEMAP.md](docs/CODEMAP.md) for modules, dependencies, routes, DB tables, and ADRs.\n{readme}\n## Core Invariants\n\n- Avoid code duplication: check [docs/CODEMAP.md](docs/CODEMAP.md) and reuse existing helpers, UI primitives, and tokens before creating new ones.\n- Keep files focused (enforced by `[arch_lint.file_size]` in `.repokit.toml`).\n\n## Verification\n\n- Before committing: run `./scripts/repokit sync` (updates `docs/CODEMAP.md` and verifies `doc-lint` + `arch-lint`).\n"
+            "# {project_name} — Agent Guide\n\n## Start Here\n\n- Start with [docs/CODEMAP.md](docs/CODEMAP.md) for modules, dependencies, routes, DB tables, and ADRs.\n{readme}\n## Core Invariants\n\n- Avoid code duplication: check [docs/CODEMAP.md](docs/CODEMAP.md) and reuse existing helpers, UI primitives, and tokens before creating new ones.\n- Keep files focused (enforced by `[arch_lint.file_size]` in `.repokit.toml`).\n{mock_rule}{tour_rule}\n## Verification\n\n- Before committing: run `./scripts/repokit sync` (updates `docs/CODEMAP.md` and verifies `doc-lint` + `arch-lint`).\n"
         );
         write("AGENTS.md", &skeleton)?;
         println!("init: created AGENTS.md");
@@ -304,4 +380,75 @@ forbid_index_without_concurrently = true
         println!("init: Stop hooks require scripts/repokit (see repository setup instructions)");
     }
     Ok(())
+}
+
+fn strings(values: impl IntoIterator<Item = impl Into<String>>) -> toml::Value {
+    toml::Value::Array(
+        values
+            .into_iter()
+            .map(|value| toml::Value::String(value.into()))
+            .collect(),
+    )
+}
+
+#[derive(Default)]
+struct Tours {
+    detected: bool,
+    config_paths: Vec<String>,
+}
+
+fn detect_tours(root: &Path, source_roots: &[String]) -> Result<Tours, String> {
+    let mut tours = Tours::default();
+    for file in sources::files(root, source_roots) {
+        if !onboarding::is_ui_source(&file) && sources::extension(&file) != "json" {
+            continue;
+        }
+        if crate::impact::is_test_path(&file) {
+            continue;
+        }
+        let text = fs::read_to_string(root.join(&file))
+            .map_err(|err| format!("cannot read {file}: {err}"))?;
+        let named = Path::new(&file).components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("onboarding")
+        });
+        if onboarding::has_selectors(&file, &text)? {
+            tours.config_paths.push(literal_glob(&file));
+            tours.detected = true;
+        } else if !tours.detected {
+            tours.detected = named
+                || (onboarding::is_ui_source(&file)
+                    && !onboarding::targets(&file, &text, &[])?.is_empty());
+        }
+    }
+    Ok(tours)
+}
+
+fn literal_glob(path: &str) -> String {
+    let mut glob = String::new();
+    for c in path.chars() {
+        if matches!(c, '[' | ']' | '*' | '?' | '{' | '}') {
+            glob.push('[');
+            glob.push(c);
+            glob.push(']');
+        } else {
+            glob.push(c);
+        }
+    }
+    glob
+}
+
+fn detected_directory(root: &Path, dir: &str) -> Option<String> {
+    let path = root.join(dir);
+    if !fs::symlink_metadata(&path).ok()?.is_dir() {
+        return None;
+    }
+    let canonical = path.canonicalize().ok()?;
+    canonical
+        .strip_prefix(root.canonicalize().ok()?)
+        .ok()?
+        .to_str()
+        .map(crate::gitdiff::normalized_path)
 }

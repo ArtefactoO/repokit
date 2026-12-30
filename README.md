@@ -8,7 +8,7 @@ The `scripts/repokit` wrapper downloads the pinned binary for your OS and archit
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.6/wrapper/repokit -o scripts/repokit
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.7/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
 ./scripts/repokit init
 ./scripts/repokit audit
@@ -17,12 +17,16 @@ chmod +x scripts/repokit
 
 `init` detects the stack and generates `.repokit.toml`, agent instructions and hooks, and `docs/CODEMAP.md`. Review the generated configuration before committing it.
 
+When `init` finds `dev-mock/` at the repository root or under `web/`, `ui/` or `frontend/`, it excludes mock sources from the code map and adds an architecture rule blocking application imports into those directories. The generated agent guide asks for mock updates and contract tests when the API changes.
+
+When `init` finds literal tour selectors under an application source directory, it fills in and enables `[onboarding_tours]`. If it finds only target markers or onboarding files, it leaves the section disabled until you provide the tour configuration. Other projects get a commented example.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `repokit codemap [--check]` | Generate or verify CODEMAP.md. |
-| `repokit check [--fix] [--base <ref>]` | Verify CODEMAP.md and run doc-lint, arch-lint and configured release-note checks. With `--fix`, regenerate the map as in `sync`. |
+| `repokit check [--fix] [--base <ref>]` | Verify CODEMAP.md and run doc-lint, arch-lint and configured release-note and onboarding checks. With `--fix`, regenerate the map as in `sync`. |
 | `repokit sync [--base <ref>] [--ratchet]` | Regenerate CODEMAP.md and run the same checks as `check`. With `--ratchet`, tighten file-size allowances after writing the map. |
 | `repokit install-hooks [--sync] [--force]` | Install a Git pre-commit hook that runs `check`, or runs `sync` and stages the map after success. |
 | `repokit doc-lint` | Check documentation paths, anchors, line references and AGENTS.md budgets. |
@@ -55,7 +59,7 @@ Reports written with `--report-out` can use an explicit absolute path and create
 
 Unrecognized keys in `.repokit.toml`, including nested settings, are configuration errors.
 
-**CODEMAP.md.** The map includes modules and symbols, imports, configured frontend routes and API consumers, OpenAPI or Go routes, SQL tables, environment variable names, package scripts and ADRs. `codemap.strip_dead_doc_refs` defaults to `true` and removes missing docs, contract and ADR references from extracted module summaries. Explicit `codemap.module_notes` appear as written. If the destination contains a handwritten map, `sync` stops before writing the map or changing file-size allowances. Run `repokit codemap` to replace it explicitly.
+**CODEMAP.md.** The map includes modules and symbols, imports, configured frontend routes and API consumers, OpenAPI or Go routes, SQL tables, environment variable names, package scripts and ADRs. `codemap.strip_dead_doc_refs` defaults to `true` and removes missing docs, contract and ADR references from extracted module summaries. `codemap.exclude_dirs` omits exact repository-relative directory trees. `codemap.exclude_patterns` matches path substrings. Explicit `codemap.module_notes` appear as written. If the destination contains a handwritten map, `sync` stops before writing the map or changing file-size allowances. Run `repokit codemap` to replace it explicitly.
 
 **Documentation.** `doc-lint` checks links and backtick paths, verifies front-matter `anchors` against the source index and enforces `AGENTS.md` line budgets. Use `<!-- ref-line-ok -->` for an intentional file-and-line reference. Included file symlinks are checked once per canonical target. Directory symlinks are skipped. Set `doc_lint.exclude = ["docs/adr/**"]` to skip matching paths from `doc_lint.include`. Globs match repository-relative paths before file symlinks are grouped.
 
@@ -63,7 +67,7 @@ Unrecognized keys in `.repokit.toml`, including nested settings, are configurati
 
 **Architecture.** `[[arch_lint.rules]]` supports forbidden imports, regex patterns, per-rule `allow_files` and the `arch-ok` marker. Rules default to `severity = "error"`. Set `severity = "warn"` on a rule to report its findings without failing the check. With `arch_lint.forbid_cycles` enabled, use `allow_cycle_modules` to exempt modules or `allow_cycle_edges = ["web/src/api -> web/src/components"]` to exempt specific directed edges. Audit and arch-lint also exempt an edge when every import implementing it is covered by a matching rule's `allow_files`. Use `[arch_lint.env_sync]` to compare environment variables referenced by source code with an example env file.
 
-Rules default to `scope = "code"`, which scans `codemap.include_dirs` and honors `codemap.exclude_patterns`. Use `scope = "repo"` to scan from the repository root, including docs, configuration and source files excluded from the code map. Both scopes respect Git ignores and skip symlinks. Use `from` and `allow_files` to select the paths checked by each rule.
+Rules default to `scope = "code"`, which scans `codemap.include_dirs` and honors `codemap.exclude_dirs` and `codemap.exclude_patterns`. Use `scope = "repo"` to scan from the repository root, including docs, configuration and source files excluded from the code map. Both scopes respect Git ignores and skip symlinks. Use `from` and `allow_files` to select the paths checked by each rule.
 
 `forbid_imports` matches globs against the resolved internal module, the normalized repository-relative path of a relative import, and the original specifier. For example, `["**/dist/**", "@pkg/core/**", "lodash"]` can match generated paths, asset imports, and external or workspace packages. Each import produces at most one finding per rule. The dependency graph still uses internal modules.
 
@@ -106,6 +110,27 @@ severity = "error"
 The example shows the defaults except for `ignore_paths`, which defaults to an empty list. The file is a JSON array with a unique kebab-case `id`, a calendar `date` in YYYY-MM-DD format and an optional `version` in each entry. Configure at least one locale and provide nonempty text for each one. Within an entry, use either a string for every locale or arrays of the same length for every locale, and provide different text for each locale.
 
 When significant files change, add an entry with both a new ID and new localized text. The check compares notes with HEAD for worktree changes or the given ref when using `--base`. It ignores the notes file, the generated code map and paths matching `ignore_paths` when deciding whether changes require an entry. Set `require_on_change = false` to validate the file alone. Use `severity = "warn"` for advisory schema and entry findings, or `missing_behavior = "error"` to require the file.
+
+## Onboarding tours
+
+The onboarding guard is available in repokit v0.5.7 and later. Enable `[onboarding_tours]` to check selectors and messages during `check`, `sync` and the Git pre-commit and agent Stop hooks. The guard defaults to disabled.
+
+```toml
+[onboarding_tours]
+enabled = true
+config_paths = ["web/src/onboarding.ts"]
+source_roots = ["web/src"]
+prop_names = ["tour"]
+allow_unused = ["e2e-settings"]
+message_paths = ["web/src/i18n/onboarding/*.json"]
+forbid_terms = ["legacy dashboard"]
+check_yo = false
+severity = "error"
+```
+
+Selectors such as `[data-tour="settings"]` must match a literal `data-tour` attribute in the UI or a literal value on a prop listed in `prop_names`. Quoted attributes and JSX string expressions both work. For a template expression such as ``data-tour={`row-${id}`}``, selectors starting with `row-` count as matched. Every static target must appear in a selector or in `allow_unused`.
+
+Use repository-relative files or globs in `config_paths` and `message_paths`, and directories in `source_roots`. The guard scans JavaScript, TypeScript, JSX and HTML sources for targets and skips test files. It reads string literals in JavaScript, TypeScript and JSON for selectors and wording. JavaScript, TypeScript and JSON string escapes are decoded before checking their text. Target discovery skips comments, the contents of HTML script, style, textarea and title elements, and CDATA in SVG and MathML. `forbid_terms` matches whole words or phrases case-insensitively. `check_yo` flags `ё` and `Ё` in strings from both path lists. Use `severity = "warn"` for advisory findings. Successful text runs print one onboarding summary with the count of distinct selector targets.
 
 ## CODEMAP.md merge driver
 
