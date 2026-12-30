@@ -1,5 +1,7 @@
+use regex::{Captures, Regex};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 pub(super) struct Attribute<'a> {
     pub name: &'a str,
@@ -145,16 +147,36 @@ fn integration_point(namespace: Namespace, name: &str, attrs: &[Attribute<'_>]) 
         (Namespace::MathMl, "mi" | "mo" | "mn" | "ms" | "mtext") => Integration::MathText,
         (Namespace::MathMl, "annotation-xml")
             if attrs.iter().any(|attr| {
-                attr.name.eq_ignore_ascii_case("encoding")
-                    && ["text/html", "application/xhtml+xml"]
-                        .iter()
-                        .any(|encoding| attr.value.eq_ignore_ascii_case(encoding))
+                attr.name.eq_ignore_ascii_case("encoding") && is_html_encoding(attr.value)
             }) =>
         {
             Integration::Html
         }
         _ => Integration::None,
     }
+}
+
+fn is_html_encoding(value: &str) -> bool {
+    // Only references that can contribute to one of the two ASCII MIME types matter.
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"&(?:#(?:[xX]([a-fA-F0-9]+)|([0-9]+));?|sol;|plus;)").unwrap()
+    });
+    let decoded = REFERENCE.replace_all(value, |reference: &Captures<'_>| {
+        let raw = &reference[0];
+        let code = match raw {
+            "&sol;" => Some(u32::from('/')),
+            "&plus;" => Some(u32::from('+')),
+            _ => match reference.get(1) {
+                Some(hex) => u32::from_str_radix(hex.as_str(), 16).ok(),
+                None => reference[2].parse().ok(),
+            },
+        };
+        code.and_then(char::from_u32)
+            .map_or_else(|| raw.to_owned(), |value| value.to_string())
+    });
+    ["text/html", "application/xhtml+xml"]
+        .iter()
+        .any(|expected| decoded.eq_ignore_ascii_case(expected))
 }
 
 const HTML_VOID_ELEMENTS: &[&str] = &[
@@ -364,4 +386,32 @@ fn tag_delimiter(c: char) -> bool {
 
 fn html_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n' | '\x0c')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotation_encoding_compares_decoded_mime_types() {
+        for encoding in [
+            "text&#47;html",
+            "text&#x2F;html",
+            "text&#47html",
+            "&#84;EXT&sol;HTML",
+            "application/xhtml&#43;xml",
+            "application/xhtml&plus;xml",
+        ] {
+            assert!(is_html_encoding(encoding), "{encoding}");
+        }
+        for encoding in [
+            "text&#xno;html",
+            "text&#0;html",
+            "text&#999999999999;html",
+            "text&amp;#47;html",
+            "text/html;charset=utf-8",
+        ] {
+            assert!(!is_html_encoding(encoding), "{encoding}");
+        }
+    }
 }
