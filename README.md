@@ -8,7 +8,7 @@ The `scripts/repokit` wrapper downloads the pinned binary for your OS and archit
 
 ```sh
 mkdir -p scripts
-curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.7/wrapper/repokit -o scripts/repokit
+curl -fsSL https://raw.githubusercontent.com/ArtefactoO/repokit/v0.5.8/wrapper/repokit -o scripts/repokit
 chmod +x scripts/repokit
 ./scripts/repokit init
 ./scripts/repokit audit
@@ -122,13 +122,36 @@ config_paths = ["web/src/onboarding.ts"]
 source_roots = ["web/src"]
 prop_names = ["tour"]
 allow_unused = ["e2e-settings"]
+allow_missing = ["shared-help"]
 message_paths = ["web/src/i18n/onboarding/*.json"]
 forbid_terms = ["legacy dashboard"]
 check_yo = false
 severity = "error"
 ```
 
-Selectors such as `[data-tour="settings"]` must match a literal `data-tour` attribute in the UI or a literal value on a prop listed in `prop_names`. Quoted attributes and JSX string expressions both work. For a template expression such as ``data-tour={`row-${id}`}``, selectors starting with `row-` count as matched. Every static target must appear in a selector or in `allow_unused`.
+Selectors such as `[data-tour="settings"]` must match a literal `data-tour` attribute in the UI or a literal value on a prop listed in `prop_names`. Quoted attributes and JSX string expressions both work. In v0.5.8 and later, ternaries such as `data-tour={smallScreen ? undefined : "search"}` and logical AND expressions such as `tour={enabled && "panel"}` contribute their literal result branches. For a template expression such as ``data-tour={`row-${id}`}``, selectors starting with `row-` count as matched. Every static target must be used by a tour or listed in `allow_unused`. Use `allow_missing` for known target IDs provided outside the scanned sources, such as a shared library component or a helper step with a separate CSS selector.
+
+Configure helpers in v0.5.8 and later to infer target IDs from standalone function calls in JavaScript and TypeScript tour configuration files.
+
+```toml
+[[onboarding_tours.helpers]]
+name = "step"
+
+[[onboarding_tours.helpers]]
+name = "destination"
+arg = 0
+suffix = "-heading"
+
+[[onboarding_tours.helpers]]
+name = "tabStep"
+prefix = "tab-"
+
+[[onboarding_tours.helpers]]
+name = "tour"
+variadic_from = 2
+```
+
+Argument indices start at zero. `arg` defaults to zero. Set `variadic_from` to take every nonempty string literal argument starting at that index. Optional `prefix` and `suffix` default to empty strings. When the call supplies an explicit `[data-tour="..."]` selector, the guard uses that selector by default. Set `skip_when_explicit_selector = false` to keep inferred IDs as well.
 
 Use repository-relative files or globs in `config_paths` and `message_paths`, and directories in `source_roots`. The guard scans JavaScript, TypeScript, JSX and HTML sources for targets and skips test files. It reads string literals in JavaScript, TypeScript and JSON for selectors and wording. JavaScript, TypeScript and JSON string escapes are decoded before checking their text. Target discovery skips comments, the contents of HTML script, style, textarea and title elements, and CDATA in SVG and MathML. `forbid_terms` matches whole words or phrases case-insensitively. `check_yo` flags `ё` and `Ё` in strings from both path lists. Use `severity = "warn"` for advisory findings. Successful text runs print one onboarding summary with the count of distinct selector targets.
 

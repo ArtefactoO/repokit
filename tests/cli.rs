@@ -1048,3 +1048,6 @@ mod v055_reports;
 
 #[path = "v057/onboarding.rs"]
 mod v057_onboarding;
+
+#[path = "v058/onboarding.rs"]
+mod v058_onboarding;

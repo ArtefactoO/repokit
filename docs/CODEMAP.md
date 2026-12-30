@@ -9,7 +9,7 @@
 | `src/archlint` | 1 | `check` (fn) |
 | `src/deps` | 1 | `Import` (struct), `Resolver` (struct) |
 | `src/hook` | 1 | `install` (fn) |
-| `src/onboarding` | 2 | `Attribute` (struct), `Literal` (struct), `attributes` (fn) |
+| `src/onboarding` | 3 | `Attribute` (struct), `HelperConfig` (struct), `Literal` (struct), `attributes` (fn), `infer` (fn) |
 
 ## Module Dependencies
 
@@ -18,3 +18,4 @@
 | `src/archlint` | `src`, `src/deps` |
 | `src/deps` | `src` |
 | `src/hook` | `src` |
+| `src/onboarding` | `src` |

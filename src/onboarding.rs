@@ -1,10 +1,13 @@
+mod helpers;
 mod html;
 mod strings;
 
 use crate::report::{ReportIssue, Severity};
-use crate::sources::{self, children, descendants};
+use crate::sources::{self, children, descendants, unparenthesized};
+use helpers::HelperConfig;
 use regex::Regex;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::ops::Range;
@@ -21,6 +24,8 @@ pub struct OnboardingConfig {
     pub source_roots: Vec<String>,
     pub prop_names: Vec<String>,
     pub allow_unused: Vec<String>,
+    pub allow_missing: Vec<String>,
+    pub helpers: Vec<HelperConfig>,
     pub message_paths: Vec<String>,
     pub forbid_terms: Vec<String>,
     pub check_yo: bool,
@@ -105,11 +110,22 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
     for file in configs.union(&messages) {
         let text = read(root, file)?;
         let lines = sources::line_starts(&text);
-        for literal in literals(file, &text)? {
+        let is_config = configs.contains(file);
+        let helpers = if is_config {
+            cfg.helpers.as_slice()
+        } else {
+            &[]
+        };
+        let collected = scan(file, &text, helpers)?;
+        for (id, byte) in collected.inferred {
+            let line = lines.partition_point(|start| *start <= byte);
+            selectors.entry(id).or_default().push((file.clone(), line));
+        }
+        for literal in collected.literals {
             let line_at =
                 |offset| lines.partition_point(|line| *line <= literal.source_byte(offset));
             let value = &literal.value;
-            if configs.contains(file) {
+            if is_config {
                 for captures in SELECTOR.captures_iter(value) {
                     let id = captures
                         .get(1)
@@ -161,11 +177,13 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
         let text = read(root, file)?;
         for (id, line, dynamic) in targets(file, &text, &cfg.prop_names)? {
             if dynamic {
-                prefixes.insert(id.to_owned());
+                prefixes.insert(id.into_owned());
             } else {
-                declared.insert(id.to_owned());
-                if !selectors.contains_key(id)
-                    && !cfg.allow_unused.iter().any(|allowed| allowed == id)
+                if !selectors.contains_key(id.as_ref())
+                    && !cfg
+                        .allow_unused
+                        .iter()
+                        .any(|allowed| allowed == id.as_ref())
                 {
                     add(
                         "unused-target",
@@ -174,11 +192,15 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
                         format!("target `{id}` is not used by a tour"),
                     );
                 }
+                declared.insert(id.into_owned());
             }
         }
     }
     for (id, locations) in &selectors {
-        if !declared.contains(id) && !prefixes.iter().any(|prefix| id.starts_with(prefix)) {
+        if !declared.contains(id)
+            && !cfg.allow_missing.contains(id)
+            && !prefixes.iter().any(|prefix| id.starts_with(prefix))
+        {
             for (file, line) in locations {
                 add(
                     "missing-target",
@@ -307,10 +329,17 @@ fn inner(node: Node<'_>, text: &str) -> Option<Range<usize>> {
         .then(|| range.start + 1..range.end - 1)
 }
 
-fn literals<'a>(file: &str, text: &'a str) -> Result<Vec<Literal<'a>>, String> {
+#[derive(Default)]
+struct Scan<'a> {
+    literals: Vec<Literal<'a>>,
+    inferred: Vec<(String, usize)>,
+}
+
+fn scan<'a>(file: &str, text: &'a str, helpers: &[HelperConfig]) -> Result<Scan<'a>, String> {
+    let mut collected = Scan::default();
     match sources::extension(file) {
         "json" => {
-            return JSON_STRING
+            collected.literals = JSON_STRING
                 .find_iter(text)
                 .map(|literal| {
                     serde_json::from_str::<String>(literal.as_str())
@@ -319,14 +348,16 @@ fn literals<'a>(file: &str, text: &'a str) -> Result<Vec<Literal<'a>>, String> {
                             format!("onboarding_tours: invalid JSON string in {file}: {err}")
                         })
                 })
-                .collect()
+                .collect::<Result<_, _>>()?;
+            return Ok(collected);
         }
         "html" => {
-            return Ok(html::attributes(text)
+            collected.literals = html::attributes(text)
                 .into_iter()
                 .filter(|attr| attr.quoted)
                 .map(|attr| Literal::raw(attr.value_start, attr.value))
-                .collect())
+                .collect();
+            return Ok(collected);
         }
         _ if !is_ui_source(file) => {
             return Err(format!("onboarding_tours: unsupported literal file {file}"));
@@ -334,55 +365,62 @@ fn literals<'a>(file: &str, text: &'a str) -> Result<Vec<Literal<'a>>, String> {
         _ => {}
     }
     let tree = parse(text, !matches!(sources::extension(file), "ts" | "mts"))?;
-    let mut found = Vec::new();
     for node in descendants(tree.root_node()) {
+        if !helpers.is_empty() && node.kind() == "call_expression" {
+            helpers::infer(node, text, helpers, &mut collected.inferred);
+        }
         if !matches!(node.kind(), "string" | "template_string") {
             continue;
         }
-        let Some(range) = inner(node, text) else {
-            continue;
-        };
-        if node
-            .parent()
-            .is_some_and(|parent| parent.kind() == "jsx_attribute")
-        {
-            found.push(Literal::raw(range.start, &text[range]));
-            continue;
-        }
-        let mut start = range.start;
-        for expression in children(node)
-            .into_iter()
-            .filter(|child| child.kind() == "template_substitution")
-        {
-            found.push(Literal::javascript(
-                start,
-                &text[start..expression.start_byte()],
-            ));
-            start = expression.end_byte();
-        }
-        if start <= range.end {
-            found.push(Literal::javascript(start, &text[start..range.end]));
-        }
+        javascript_literals(node, text, |literal| collected.literals.push(literal));
     }
-    found.sort_unstable_by_key(|literal| literal.start);
-    Ok(found)
+    collected
+        .literals
+        .sort_unstable_by_key(|literal| literal.start);
+    Ok(collected)
+}
+
+fn javascript_literals<'a>(node: Node<'_>, text: &'a str, mut append: impl FnMut(Literal<'a>)) {
+    let Some(range) = inner(node, text) else {
+        return;
+    };
+    if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "jsx_attribute")
+    {
+        append(Literal::raw(range.start, &text[range]));
+        return;
+    }
+    let mut start = range.start;
+    for expression in children(node)
+        .into_iter()
+        .filter(|child| child.kind() == "template_substitution")
+    {
+        append(Literal::javascript(
+            start,
+            &text[start..expression.start_byte()],
+        ));
+        start = expression.end_byte();
+    }
+    if start <= range.end {
+        append(Literal::javascript(start, &text[start..range.end]));
+    }
 }
 
 pub fn has_selectors(file: &str, text: &str) -> Result<bool, String> {
     Ok(
         (text.contains("data-tour")
             || (sources::extension(file) == "json" && text.contains(r"\u")))
-            && literals(file, text)?
+            && scan(file, text, &[])?
+                .literals
                 .into_iter()
                 .any(|literal| SELECTOR.is_match(&literal.value)),
     )
 }
 
-pub fn targets<'a>(
-    file: &str,
-    text: &'a str,
-    props: &[String],
-) -> Result<Vec<(&'a str, usize, bool)>, String> {
+type Target<'a> = (Cow<'a, str>, usize, bool);
+
+pub fn targets<'a>(file: &str, text: &'a str, props: &[String]) -> Result<Vec<Target<'a>>, String> {
     if sources::extension(file) == "html" {
         let lines = sources::line_starts(text);
         return Ok(html::attributes(text)
@@ -396,7 +434,7 @@ pub fn targets<'a>(
             })
             .map(|attr| {
                 (
-                    attr.value,
+                    Cow::Borrowed(attr.value),
                     lines.partition_point(|line| *line <= attr.name_start),
                     false,
                 )
@@ -417,7 +455,8 @@ pub fn targets<'a>(
         if name != "data-tour" && !props.iter().any(|prop| prop == name) {
             continue;
         }
-        let expression = if value.kind() == "jsx_expression" {
+        let is_expression = value.kind() == "jsx_expression";
+        let expression = if is_expression {
             let parts = children(*value);
             let [expression] = parts.as_slice() else {
                 continue;
@@ -426,25 +465,80 @@ pub fn targets<'a>(
         } else {
             *value
         };
-        if !matches!(expression.kind(), "string" | "template_string") {
-            continue;
-        }
-        let Some(mut range) = inner(expression, text) else {
-            continue;
-        };
-        let dynamic = children(expression)
-            .into_iter()
-            .find(|child| child.kind() == "template_substitution");
-        if let Some(expression) = dynamic {
-            range.end = range.end.min(expression.start_byte());
-        }
-        if !range.is_empty() {
-            found.push((
-                &text[range],
-                attribute.start_position().row + 1,
-                dynamic.is_some(),
-            ));
+        let line = attribute.start_position().row + 1;
+        for value in jsx_values(expression) {
+            let Some(mut range) = inner(value, text) else {
+                continue;
+            };
+            let dynamic = children(value)
+                .into_iter()
+                .find(|child| child.kind() == "template_substitution");
+            if let Some(substitution) = dynamic {
+                range.end = range.end.min(substitution.start_byte());
+            }
+            let raw = &text[range.clone()];
+            let id = if is_expression {
+                Literal::javascript(range.start, raw).value
+            } else {
+                Cow::Borrowed(raw)
+            };
+            if !id.is_empty() {
+                found.push((id, line, dynamic.is_some()));
+            }
         }
     }
     Ok(found)
+}
+
+fn jsx_values(expression: Node<'_>) -> Vec<Node<'_>> {
+    let mut found = Vec::new();
+    let mut pending = vec![expression];
+    while let Some(node) = pending.pop() {
+        let node = unparenthesized(node);
+        match node.kind() {
+            "ternary_expression" => {
+                pending.extend(
+                    ["alternative", "consequence"]
+                        .into_iter()
+                        .filter_map(|field| node.child_by_field_name(field)),
+                );
+            }
+            "binary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "&&") =>
+            {
+                pending.extend(node.child_by_field_name("right"));
+            }
+            "string" | "template_string" => found.push(node),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jsx_targets_include_result_branches_and_logical_rhs() {
+        let text = r#"<Page tour={debug("ignored") ? (enabled && "panel") : (mobile ? undefined : "search")} />"#;
+        let targets = targets("Page.tsx", text, &["tour".into()]).unwrap();
+        assert_eq!(
+            targets,
+            [
+                (Cow::Borrowed("panel"), 1, false),
+                (Cow::Borrowed("search"), 1, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn allowed_missing_targets_are_exact_ids() {
+        let config: OnboardingConfig =
+            toml::from_str("allow_missing = ['external', 'fallback']").unwrap();
+        assert_eq!(config.allow_missing, ["external", "fallback"]);
+        assert!(config.allow_unused.is_empty());
+    }
 }
