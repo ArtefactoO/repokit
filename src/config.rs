@@ -1,3 +1,4 @@
+use crate::onboarding::OnboardingConfig;
 use crate::releasenotes::ReleaseNotesConfig;
 use crate::report::Severity;
 use serde::Deserialize;
@@ -25,6 +26,8 @@ pub struct Config {
     pub doctor: DoctorConfig,
     #[serde(default)]
     pub release_notes: Option<ReleaseNotesConfig>,
+    #[serde(default)]
+    pub onboarding_tours: OnboardingConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -52,6 +55,8 @@ pub struct CodemapConfig {
     pub include_dirs: Vec<String>,
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    #[serde(default)]
+    pub exclude_dirs: Vec<String>,
     #[serde(default)]
     pub openapi: Option<String>,
     #[serde(default)]
@@ -85,6 +90,7 @@ impl Default for CodemapConfig {
             max_symbols_per_module: default_max_symbols(),
             include_dirs: Vec::new(),
             exclude_patterns: Vec::new(),
+            exclude_dirs: Vec::new(),
             openapi: None,
             extra_routes_dirs: Vec::new(),
             migrations_dir: None,
@@ -98,6 +104,18 @@ impl Default for CodemapConfig {
             module_notes: BTreeMap::new(),
             domain_docs: Vec::new(),
         }
+    }
+}
+
+impl CodemapConfig {
+    pub fn excludes(&self, file: &str) -> bool {
+        self.exclude_dirs
+            .iter()
+            .any(|dir| Path::new(file).starts_with(dir))
+            || self
+                .exclude_patterns
+                .iter()
+                .any(|pattern| file.contains(pattern))
     }
 }
 
@@ -426,6 +444,24 @@ pub fn parse_config(raw: &str) -> Result<Config, String> {
             *path = crate::gitdiff::normalized_path(path);
         }
     };
+    for dir in &mut config.codemap.exclude_dirs {
+        *dir = crate::gitdiff::normalized_path(dir);
+        let path = Path::new(dir);
+        if !path
+            .components()
+            .any(|part| matches!(part, std::path::Component::Normal(_)))
+            || path.components().any(|part| {
+                !matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(format!(
+                "codemap.exclude_dirs: expected a repository-relative directory: {dir}"
+            ));
+        }
+    }
     normalize(&mut config.codemap.openapi);
     normalize(&mut config.codemap.package_json);
     normalize(&mut config.codemap.env_file);
@@ -464,5 +500,6 @@ pub fn parse_config(raw: &str) -> Result<Config, String> {
         crate::archlint::build_globset(&notes.ignore_paths)
             .map_err(|err| format!("release_notes.ignore_paths: {err}"))?;
     }
+    config.onboarding_tours.validate()?;
     Ok(config)
 }

@@ -51,8 +51,7 @@ pub fn extract_frontend(
     }
 
     if !cfg.api_scan_dirs.is_empty() {
-        out.api_consumers =
-            extract_api_consumers(root, &cfg.api_scan_dirs, &codemap_cfg.exclude_patterns)?;
+        out.api_consumers = extract_api_consumers(root, &cfg.api_scan_dirs, codemap_cfg)?;
     }
 
     Ok(out)
@@ -204,7 +203,7 @@ fn classify_css_token(tok: &str) -> &'static str {
 pub fn extract_api_consumers(
     root: &Path,
     api_scan_dirs: &[String],
-    exclude_patterns: &[String],
+    codemap: &crate::config::CodemapConfig,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let ignore = crate::gitignore::GitIgnore::for_root(root);
     let api_re = Regex::new(r#"['"](/api/[a-zA-Z0-9_{}/-]+)['"]"#).map_err(|e| e.to_string())?;
@@ -228,7 +227,7 @@ pub fn extract_api_consumers(
                 continue;
             };
             let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if exclude_patterns.iter().any(|p| rel.contains(p.as_str())) {
+            if codemap.excludes(&rel) {
                 continue;
             }
             let Ok(src) = fs::read_to_string(path) else {

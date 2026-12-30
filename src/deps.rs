@@ -182,7 +182,7 @@ pub fn build_dep_graph(
             .into_iter()
             .filter(|file| {
                 crate::indexer::language_for_ext(crate::sources::extension(file)).is_some()
-                    && !excluded(file, cfg)
+                    && !cfg.excludes(file)
             })
             .collect(),
         &known,
@@ -201,12 +201,6 @@ pub fn module_dir(file: &str) -> &str {
     )
 }
 
-pub(crate) fn excluded(file: &str, cfg: &CodemapConfig) -> bool {
-    cfg.exclude_patterns
-        .iter()
-        .any(|pattern| file.contains(pattern))
-}
-
 pub fn affected_graph(
     root: &Path,
     files: &BTreeSet<String>,
@@ -221,7 +215,7 @@ pub fn affected_graph(
         root,
         files
             .iter()
-            .filter(|file| crate::impact::is_test_path(file) || !excluded(file, cfg))
+            .filter(|file| crate::impact::is_test_path(file) || !cfg.excludes(file))
             .cloned()
             .collect(),
         &known,

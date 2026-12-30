@@ -958,10 +958,7 @@ pub fn check(
                 "go" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "rs"
             )
             && !crate::impact::is_test_path(&file)
-            && !codemap
-                .exclude_patterns
-                .iter()
-                .any(|pattern| file.contains(pattern));
+            && !codemap.excludes(&file);
         let scan_secrets = cfg.forbid_secrets && (scan_code || secret_config(&file));
         let scan_infra =
             cfg.forbid_hardcoded_dsn || cfg.forbid_hardcoded_hosts || cfg.forbid_hardcoded_urls;

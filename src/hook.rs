@@ -188,6 +188,7 @@ fn collect_stop_issues(
         .into_iter()
         .map(ReportIssue::from)
         .chain(crate::releasenotes::check(&root, &cfg, None)?)
+        .chain(crate::onboarding::check(&root, &cfg.onboarding_tours)?.issues)
     {
         let text = issue.text();
         if issue.severity == Severity::Warn {

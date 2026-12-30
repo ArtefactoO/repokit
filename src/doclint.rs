@@ -484,6 +484,7 @@ mod tests {
             impact: Default::default(),
             doctor: Default::default(),
             release_notes: None,
+            onboarding_tours: Default::default(),
         };
         let idx = crate::indexer::build_index(&tmp, &cfg.codemap).unwrap();
         let err = run_doc_lint(&tmp, &cfg, &idx).unwrap_err();

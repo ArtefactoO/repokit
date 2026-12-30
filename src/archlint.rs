@@ -312,10 +312,10 @@ pub fn file_size_budget(
     });
     if size.max_lines == 0
         || !(scoped || include_explicit && allowed.is_some())
-        || codemap
+        || codemap.excludes(file)
+        || size
             .exclude_patterns
             .iter()
-            .chain(&size.exclude_patterns)
             .any(|pattern| file.contains(pattern))
     {
         return None;

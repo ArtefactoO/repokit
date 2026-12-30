@@ -21,6 +21,7 @@ mod hook;
 mod impact;
 mod indexer;
 mod init;
+mod onboarding;
 mod openapidiff;
 mod querykeys;
 mod ratchet;
@@ -428,6 +429,9 @@ fn run_checks(
         statuses.push(arch_status(&arch));
         issues.extend(arch);
         issues.extend(releasenotes::check(root, cfg, base)?);
+        let tours = onboarding::check(root, &cfg.onboarding_tours)?;
+        statuses.extend(tours.status);
+        issues.extend(tours.issues);
         options.report.emit(root, command, &issues, &statuses)?;
         return Ok(rendered);
     }
@@ -464,6 +468,20 @@ fn run_checks(
         if issue.severity == report::Severity::Error {
             failed.push("release-notes");
         }
+    }
+    let tours = onboarding::check(root, &cfg.onboarding_tours)?;
+    if let Some(status) = tours.status {
+        println!("{status}");
+    }
+    for issue in &tours.issues {
+        eprintln!("{}", seclint::redact(&issue.text()));
+    }
+    if tours
+        .issues
+        .iter()
+        .any(|issue| issue.severity == report::Severity::Error)
+    {
+        failed.push("onboarding-tours");
     }
     if failed.is_empty() {
         return Ok(rendered);

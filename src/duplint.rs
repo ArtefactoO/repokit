@@ -50,13 +50,7 @@ pub fn check_duplicates(
                 continue;
             };
             let rel = rel_path.to_string_lossy().replace('\\', "/");
-            if codemap_cfg
-                .exclude_patterns
-                .iter()
-                .any(|p| rel.contains(p.as_str()))
-                || allow_set.is_match(&rel)
-                || !seen.insert(rel.clone())
-            {
+            if codemap_cfg.excludes(&rel) || allow_set.is_match(&rel) || !seen.insert(rel.clone()) {
                 continue;
             }
             let Ok(src) = fs::read_to_string(path) else {
