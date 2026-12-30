@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="785" viewBox="0 0 1200 785"
+     role="img" aria-labelledby="title description">
+  <title id="title">The repokit workflow</title>
+  <desc id="description">Initialize the code map, guide and config. Run checks in pre-commit, agent Stop hooks or CI. CI emits GitHub Annotations, GitLab Code Quality or JSON. Check runs the configured guards. Ratchet and impact are separate commands for maintenance and review.</desc>
+  <rect x="1" y="1" width="1198" height="783" rx="26" fill="#12241e" stroke="#39584a" stroke-width="2"/>
+
+  <g id="steps" fill="#182e26">
+    <rect x="139" y="43" width="1008" height="104" rx="12"/>
+    <rect x="139" y="163" width="1008" height="134" rx="12"/>
+    <rect x="139" y="313" width="1008" height="211" rx="12"/>
+    <rect x="139" y="540" width="1008" height="197" rx="12"/>
+  </g>
+
+  <g id="flow" stroke="#91e5af" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M83 117v73m-8-8 8 8 8-8 M83 242v98m-8-8 8 8 8-8 M83 392v175m-8-8 8 8 8-8"/>
+    <circle cx="83" cy="94" r="22" fill="#243f32"/>
+    <path d="m76 88 8 6-8 6m12 0h5"/>
+    <circle cx="83" cy="219" r="22" fill="#243f32"/>
+    <path d="M78 210v18m0-16h10m-10 14h10"/>
+    <circle cx="83" cy="369" r="22" fill="#243f32"/>
+    <path d="M75 369h16m-6-6 6 6-6 6"/>
+    <circle cx="83" cy="596" r="22" fill="#243f32"/>
+    <path d="m75 596 6 6 10-12"/>
+  </g>
+
+  <g id="commands" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="38" font-weight="600" fill="#ecf8ee">
+    <text x="171" y="111" fill="#91e5af">$ repokit init</text>
+    <text x="171" y="391" fill="#91e5af">$ repokit check</text>
+  </g>
+
+  <g id="labels" font-family="system-ui, sans-serif" fill="#ecf8ee">
+    <text x="534" y="110" font-size="37">Detect the stack</text>
+    <text x="171" y="234" font-size="42" font-weight="700">Project files</text>
+    <text x="534" y="217" font-size="37" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">docs/CODEMAP.md</text>
+    <text x="534" y="262" font-size="34" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">AGENTS.md · .repokit.toml</text>
+
+    <text x="534" y="376" font-size="33" font-weight="650">Git pre-commit · Agent Stop hook · CI</text>
+    <text x="534" y="428" font-size="31" fill="#afc6b7">GitHub Annotations</text>
+    <text x="534" y="469" font-size="31" fill="#afc6b7">GitLab Code Quality · JSON</text>
+    <path d="M512 402v76" stroke="#39584a" stroke-width="2"/>
+
+    <text x="171" y="610" font-size="42" font-weight="700">Guards</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="33">
+      <text x="534" y="591">codemap · doc-lint</text>
+      <text x="534" y="637">arch-lint · onboarding-tours</text>
+      <text x="534" y="699">ratchet · impact</text>
+    </g>
+    <path d="M171 660h941" stroke="#39584a" stroke-width="2"/>
+    <text x="171" y="699" fill="#afc6b7" font-size="30">Maintenance &amp; review</text>
+  </g>
+</svg>
